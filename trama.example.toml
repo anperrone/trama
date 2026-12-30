@@ -1,0 +1,111 @@
+# trama configuration.
+# Global: ~/.trama/config.toml   Project: <project>/.trama/config.toml
+# The project file is honoured in full only after `trama trust`; until then it
+# can only add deny rules.
+
+[models]
+# Form: provider/model-id. Built-in providers: anthropic, openai, bedrock, mantle.
+default = "anthropic/claude-sonnet-5-6"
+# Tried in order when the main model fails (rate limit, provider error).
+fallback = []
+# max_tokens = 8192
+# temperature = 0.2
+# context_window = 200000   # only if the SDK does not know the model
+
+[models.profiles]
+# Models for secondary roles; unset roles use `default`.
+subagent = "anthropic/claude-haiku-5-5"
+compact = "anthropic/claude-haiku-5-5"
+
+# Extra providers, used as <name>/<model-id>. Keys live in environment
+# variables, never in this file.
+# [providers.ollama]
+# kind = "openai-chat"                  # anthropic | openai | openai-chat | bedrock | mantle
+# base_url = "http://localhost:11434/v1"
+#
+# [providers.openrouter]
+# kind = "openai-chat"
+# base_url = "https://openrouter.ai/api/v1"
+# api_key_env = "OPENROUTER_API_KEY"
+
+[tools]
+# read, write, edit and bash are always on. These are the extras.
+extra = ["grep", "glob", "todo", "web_fetch", "subagent"]
+
+[permissions]
+# Rules: `tool` or `tool(pattern)`, with * as the wildcard.
+# Order: deny, then allow, then `default`.
+allow = [
+  "read",
+  "grep",
+  "glob",
+  "bash(git status*)",
+  "bash(git diff*)",
+  "bash(git log*)",
+  "bash(ls*)",
+]
+deny = [
+  "read(*/.env)",
+  "read(*/.env.*)",
+  "read(*/.ssh/*)",
+  "read(*/.aws/credentials)",
+  "bash(rm -rf*)",
+  "bash(sudo *)",
+]
+# ask = ask for confirmation (terminal or Telegram; denied where nobody can answer)
+default = "ask"
+
+[workspace]
+# Where AGENTS.md, SOUL.md, MEMORY.md, memory/ and HEARTBEAT.md live.
+# dir = "~/.trama/workspace"
+
+[skills]
+enabled = true
+# Also read .claude/skills and ~/.claude/skills.
+claude_compat = true
+dirs = []
+
+[mcp]
+enabled = true
+# On top of ~/.trama/mcp.json and <project>/.mcp.json (`mcpServers` format).
+files = []
+prefix_with_server_name = true
+
+[compaction]
+threshold = 0.75        # summarize at 75% of the context window
+summary_ratio = 0.3     # share of the oldest messages to summarize
+preserve_recent = 10    # recent messages that are never summarized
+
+# Hooks: shell commands around tool calls. They receive the event as JSON on stdin.
+# A pre_tool hook that exits with code 2 blocks the call.
+# [[hooks.pre_tool]]
+# match = "bash"
+# command = "~/.trama/hooks/check-command.sh"
+#
+# [[hooks.post_tool]]
+# match = "edit"
+# command = "cargo fmt --quiet || true"
+
+[gateway.telegram]
+enabled = false
+token_env = "TELEGRAM_BOT_TOKEN"
+allowed_users = []            # allowed Telegram user ids; empty = nobody
+approval_timeout_secs = 600
+
+# Slack over Socket Mode: an outbound WebSocket, no public URL needed.
+[gateway.slack]
+enabled = false
+app_token_env = "SLACK_APP_TOKEN"   # app-level token, xapp-...
+bot_token_env = "SLACK_BOT_TOKEN"   # bot token, xoxb-...
+allowed_users = []                  # Slack member ids (U...); empty = nobody
+approval_timeout_secs = 600
+
+[gateway.http]
+enabled = false
+bind = "127.0.0.1:8787"
+# token_env = "TRAMA_HTTP_TOKEN"   # required when bind is not loopback
+
+[gateway.heartbeat]
+enabled = false
+every_minutes = 30
+# notify_chat_id = 123456789       # Telegram chat that receives the alerts

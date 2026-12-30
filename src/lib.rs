@@ -1,0 +1,21 @@
+//! trama: an agent harness on the AWS Strands SDK for Rust.
+//!
+//! It borrows one idea from each of three harnesses:
+//! - from Pi, a small core: four tools, a short system prompt, everything else opt-in;
+//! - from Claude Code, the working surface: skills, MCP, permission rules, hooks, subagents,
+//!   slash commands, plan mode;
+//! - from OpenClaw, the always-on side: a gateway with messaging channels, a heartbeat, and
+//!   memory kept in markdown files.
+
+pub mod commands;
+pub mod config;
+pub mod gateway;
+pub mod harness;
+pub mod headless;
+pub mod hooks;
+pub mod models;
+pub mod permissions;
+pub mod repl;
+pub mod session;
+pub mod tools;
+pub mod workspace;

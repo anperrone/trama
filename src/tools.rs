@@ -1,0 +1,246 @@
+//! The tools the model sees.
+//!
+//! Core (always on): `read`, `write`, `edit`, `bash`, all from Strands. Extras, switched on in
+//! `tools.extra`: `web_fetch`, `subagent` and `todo` from Strands, and `grep` and `glob`, which
+//! Strands does not ship and are defined here.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use globset::GlobBuilder;
+use ignore::WalkBuilder;
+use regex::RegexBuilder;
+use strands::{ToolError, tools};
+
+const MAX_GREP_MATCHES: usize = 200;
+const MAX_GLOB_RESULTS: usize = 500;
+const MAX_LINE_CHARS: usize = 300;
+const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// File search rooted at the working directory. Both tools skip what `.gitignore` skips.
+pub struct Search {
+    cwd: PathBuf,
+}
+
+impl Search {
+    pub fn new(cwd: impl Into<PathBuf>) -> Arc<Self> {
+        Arc::new(Self { cwd: cwd.into() })
+    }
+
+    fn root(&self, path: Option<String>) -> PathBuf {
+        match path {
+            Some(path) if Path::new(&path).is_absolute() => PathBuf::from(path),
+            Some(path) => self.cwd.join(path),
+            None => self.cwd.clone(),
+        }
+    }
+}
+
+#[tools]
+impl Search {
+    /// Search file contents with a regular expression. Returns `path:line: text` for each match,
+    /// skipping files ignored by git and binary files.
+    #[tool]
+    pub async fn grep(
+        &self,
+        /// Regular expression to search for (Rust regex syntax).
+        pattern: String,
+        /// File or directory to search. Defaults to the working directory.
+        path: Option<String>,
+        /// Only search files whose path matches this glob, for example "*.rs" or "src/**/*.ts".
+        include: Option<String>,
+        /// Match case-insensitively.
+        ignore_case: Option<bool>,
+    ) -> Result<String, ToolError> {
+        let root = self.root(path);
+        tokio::task::spawn_blocking(move || {
+            grep_blocking(&root, &pattern, include.as_deref(), ignore_case.unwrap_or(false))
+        })
+        .await
+        .map_err(|error| ToolError::msg(format!("grep failed: {error}")))?
+    }
+
+    /// Find files by name with a glob pattern such as "**/*.rs" or "src/*.toml". Returns matching
+    /// paths, most recently modified first.
+    #[tool]
+    pub async fn glob(
+        &self,
+        /// Glob pattern, relative to the directory searched.
+        pattern: String,
+        /// Directory to search. Defaults to the working directory.
+        path: Option<String>,
+    ) -> Result<String, ToolError> {
+        let root = self.root(path);
+        tokio::task::spawn_blocking(move || glob_blocking(&root, &pattern))
+            .await
+            .map_err(|error| ToolError::msg(format!("glob failed: {error}")))?
+    }
+}
+
+fn matcher(pattern: &str) -> Result<globset::GlobMatcher, ToolError> {
+    // Like git and ripgrep: a pattern without a slash matches at any depth.
+    let pattern = if pattern.contains('/') {
+        pattern.to_owned()
+    } else {
+        format!("**/{pattern}")
+    };
+    GlobBuilder::new(&pattern)
+        .literal_separator(true)
+        .build()
+        .map(|glob| glob.compile_matcher())
+        .map_err(|error| ToolError::msg(format!("invalid glob: {error}")))
+}
+
+fn files(root: &Path) -> impl Iterator<Item = PathBuf> {
+    WalkBuilder::new(root)
+        .hidden(false)
+        .filter_entry(|entry| entry.file_name() != ".git")
+        .build()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+        .map(ignore::DirEntry::into_path)
+}
+
+fn relative<'a>(path: &'a Path, root: &Path) -> &'a Path {
+    path.strip_prefix(root).unwrap_or(path)
+}
+
+fn grep_blocking(root: &Path, pattern: &str, include: Option<&str>, ignore_case: bool) -> Result<String, ToolError> {
+    if !root.exists() {
+        return Err(ToolError::msg(format!("{} does not exist", root.display())));
+    }
+    let regex = RegexBuilder::new(pattern)
+        .case_insensitive(ignore_case)
+        .build()
+        .map_err(|error| ToolError::msg(format!("invalid regex: {error}")))?;
+    let include = include.map(matcher).transpose()?;
+
+    let mut out = Vec::new();
+    let mut truncated = false;
+    'files: for path in files(root) {
+        if include
+            .as_ref()
+            .is_some_and(|glob| !glob.is_match(relative(&path, root)))
+        {
+            continue;
+        }
+        if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > MAX_FILE_BYTES) {
+            continue;
+        }
+        // Not UTF-8 means binary for our purposes.
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for (number, line) in text.lines().enumerate() {
+            if !regex.is_match(line) {
+                continue;
+            }
+            if out.len() == MAX_GREP_MATCHES {
+                truncated = true;
+                break 'files;
+            }
+            let shown: String = line.trim_end().chars().take(MAX_LINE_CHARS).collect();
+            out.push(format!("{}:{}: {}", path.display(), number + 1, shown));
+        }
+    }
+    if out.is_empty() {
+        return Ok("No matches.".to_owned());
+    }
+    if truncated {
+        out.push(format!(
+            "[stopped at {MAX_GREP_MATCHES} matches; narrow the pattern or the path]"
+        ));
+    }
+    Ok(out.join("\n"))
+}
+
+fn glob_blocking(root: &Path, pattern: &str) -> Result<String, ToolError> {
+    if !root.is_dir() {
+        return Err(ToolError::msg(format!("{} is not a directory", root.display())));
+    }
+    let glob = matcher(pattern)?;
+    let mut found: Vec<(SystemTime, PathBuf)> = files(root)
+        .filter(|path| glob.is_match(relative(path, root)))
+        .map(|path| {
+            let modified = std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            (modified, path)
+        })
+        .collect();
+    if found.is_empty() {
+        return Ok("No files found.".to_owned());
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let total = found.len();
+    let mut out: Vec<String> = found
+        .into_iter()
+        .take(MAX_GLOB_RESULTS)
+        .map(|(_, path)| path.display().to_string())
+        .collect();
+    if total > MAX_GLOB_RESULTS {
+        out.push(format!("[{} more files not shown]", total - MAX_GLOB_RESULTS));
+    }
+    Ok(out.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {\n    println!(\"Hello\");\n}\n").unwrap();
+        std::fs::write(root.join("src/deep/lib.rs"), "pub fn hello() {}\n").unwrap();
+        std::fs::write(root.join("target/out.rs"), "fn hello_ignored() {}\n").unwrap();
+        std::fs::write(root.join("README.md"), "hello docs\n").unwrap();
+        std::fs::write(root.join("blob.bin"), [0xff, 0xfe, 0x00, 0x68]).unwrap();
+        tmp
+    }
+
+    #[test]
+    fn grep_finds_matches_with_line_numbers_and_respects_gitignore() {
+        let tmp = tree();
+        let out = grep_blocking(tmp.path(), "hello", None, false).unwrap();
+        assert!(out.contains("src/deep/lib.rs:1: pub fn hello() {}"), "{out}");
+        assert!(out.contains("README.md:1: hello docs"), "{out}");
+        assert!(!out.contains("target"), "{out}");
+        assert!(!out.contains("Hello"), "case-sensitive by default: {out}");
+    }
+
+    #[test]
+    fn grep_filters_by_glob_and_case() {
+        let tmp = tree();
+        let out = grep_blocking(tmp.path(), "hello", Some("*.rs"), true).unwrap();
+        assert!(out.contains("src/main.rs:2:"), "{out}");
+        assert!(!out.contains("README.md"), "{out}");
+    }
+
+    #[test]
+    fn grep_reports_no_matches_and_bad_patterns() {
+        let tmp = tree();
+        assert_eq!(
+            grep_blocking(tmp.path(), "zzz_nothing", None, false).unwrap(),
+            "No matches."
+        );
+        assert!(grep_blocking(tmp.path(), "(", None, false).is_err());
+        assert!(grep_blocking(&tmp.path().join("missing"), "x", None, false).is_err());
+    }
+
+    #[test]
+    fn glob_matches_at_any_depth_without_a_slash() {
+        let tmp = tree();
+        let out = glob_blocking(tmp.path(), "*.rs").unwrap();
+        assert!(out.contains("src/main.rs") && out.contains("src/deep/lib.rs"), "{out}");
+        assert!(!out.contains("target"), "{out}");
+        let top = glob_blocking(tmp.path(), "src/*.rs").unwrap();
+        assert!(top.contains("src/main.rs") && !top.contains("deep"), "{top}");
+        assert_eq!(glob_blocking(tmp.path(), "*.py").unwrap(), "No files found.");
+    }
+}
