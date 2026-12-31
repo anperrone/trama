@@ -128,7 +128,7 @@ impl Harness {
         if config.skills.enabled {
             skill_dirs.push(home.skills_dir());
             if config.skills.claude_compat {
-                skill_dirs.extend(dirs::home_dir().map(|dir| dir.join(".claude").join("skills")));
+                skill_dirs.extend(std::env::home_dir().map(|dir| dir.join(".claude").join("skills")));
                 skill_dirs.push(project.join(".claude").join("skills"));
             }
             skill_dirs.push(project.join(".trama").join("skills"));
@@ -532,7 +532,7 @@ pub fn init_home(home: &Home, workspace: &Workspace) -> Result<Vec<PathBuf>> {
 }
 
 pub fn display_path(path: &Path) -> String {
-    match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+    match std::env::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
     }

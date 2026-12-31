@@ -167,7 +167,7 @@ fn strip_comments(text: &str) -> String {
 /// outermost first so the nearest one has the last word. In each directory `AGENTS.md` wins over
 /// `CLAUDE.md`.
 pub fn project_instructions(cwd: &Path) -> Vec<(PathBuf, String)> {
-    let home = dirs::home_dir();
+    let home = std::env::home_dir();
     let mut found = Vec::new();
     for dir in cwd.ancestors() {
         if Some(dir) == home.as_deref() {

@@ -357,7 +357,7 @@ impl Home {
         if let Some(dir) = std::env::var_os("TRAMA_HOME").filter(|v| !v.is_empty()) {
             return Ok(Self(PathBuf::from(dir)));
         }
-        let home = dirs::home_dir().context("cannot find the home directory")?;
+        let home = std::env::home_dir().context("cannot find the home directory")?;
         Ok(Self(home.join(".trama")))
     }
 
@@ -408,7 +408,7 @@ impl Home {
 /// The nearest ancestor of `cwd` holding a `.trama` directory, a `.git`, or an `.mcp.json`;
 /// `cwd` itself when there is none.
 pub fn project_root(cwd: &Path) -> PathBuf {
-    let home = dirs::home_dir();
+    let home = std::env::home_dir();
     for dir in cwd.ancestors() {
         if Some(dir) == home.as_deref() {
             break;
@@ -469,7 +469,7 @@ pub fn load(home: &Home, project: &Path, trusted: bool, extra: Option<&Path>) ->
 
 /// `~/x` becomes `<home>/x`; TOML has no notion of the home directory.
 fn expand_home(path: &Path) -> PathBuf {
-    match (path.strip_prefix("~"), dirs::home_dir()) {
+    match (path.strip_prefix("~"), std::env::home_dir()) {
         (Ok(rest), Some(home)) => home.join(rest),
         _ => path.to_path_buf(),
     }
@@ -658,7 +658,7 @@ mod tests {
 
     #[test]
     fn tilde_in_paths_is_expanded() {
-        let home_dir = dirs::home_dir().unwrap();
+        let home_dir = std::env::home_dir().unwrap();
         assert_eq!(
             expand_home(Path::new("~/.trama/workspace")),
             home_dir.join(".trama/workspace")

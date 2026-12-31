@@ -88,7 +88,7 @@ impl Rule {
 
 fn anchor_path(pattern: &str, cwd: &Path) -> String {
     if let Some(rest) = pattern.strip_prefix("~/")
-        && let Some(home) = dirs::home_dir()
+        && let Some(home) = std::env::home_dir()
     {
         return home.join(rest).to_string_lossy().into_owned();
     }
