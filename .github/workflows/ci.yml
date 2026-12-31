@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  pull_request:
   push:
     branches: ["**"]
   workflow_dispatch:
@@ -28,6 +29,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - run: cargo check --all-targets --no-default-features --features anthropic,openai --locked
 
   test:
     name: Test
@@ -35,9 +37,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: rustup toolchain install stable --profile minimal --component llvm-tools-preview && rustup default stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked
+      - run: python3 scripts/coverage.py
+      - run: cargo test --doc --locked
 
   build:
     name: Build (${{ matrix.os }})
