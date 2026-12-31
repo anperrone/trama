@@ -67,6 +67,7 @@ enum Command {
     /// List saved sessions
     Sessions,
     /// Start the gateway: Telegram, Slack, local HTTP API, heartbeat
+    #[cfg(feature = "gateway")]
     Gateway,
 }
 
@@ -132,10 +133,7 @@ async fn run(cli: Cli) -> Result<()> {
         config: cli.config.clone(),
         skip_mcp: matches!(cli.command, Some(Command::Check | Command::Sessions)),
     };
-    let harness = Arc::new(Harness::load(options).await?);
-    if let Some(model) = &cli.model {
-        models::check(&harness.config, model)?;
-    }
+    let harness = Arc::new(Harness::load_with_model(options, cli.model).await?);
 
     let session = match (&cli.resume, cli.continue_last) {
         (Some(id), _) => {
@@ -163,11 +161,12 @@ async fn run(cli: Cli) -> Result<()> {
             sessions(&harness);
             Ok(())
         }
+        #[cfg(feature = "gateway")]
         Some(Command::Gateway) => trama::gateway::run(harness.clone()).await,
         Some(Command::Init | Command::Trust) => unreachable!("handled above"),
         None => {
             let options = RunOptions {
-                model: cli.model,
+                model: None,
                 session,
                 plan: cli.plan,
                 yolo: cli.yolo,

@@ -1,6 +1,7 @@
 //! The Slack channel against a fake Slack: real HTTP for the Web API, a real WebSocket for
 //! Socket Mode, and the scripted model behind the agent.
 
+#![cfg(feature = "gateway")]
 mod support;
 
 use std::sync::{Arc, Mutex};

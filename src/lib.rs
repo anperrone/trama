@@ -9,6 +9,7 @@
 
 pub mod commands;
 pub mod config;
+#[cfg(feature = "gateway")]
 pub mod gateway;
 pub mod harness;
 pub mod headless;

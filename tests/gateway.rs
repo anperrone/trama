@@ -1,3 +1,4 @@
+#![cfg(feature = "gateway")]
 //! The gateway's lanes and HTTP API, on the scripted model. The HTTP test binds a real socket on
 //! loopback and talks to it with a real client.
 
