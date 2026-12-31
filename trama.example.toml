@@ -86,6 +86,9 @@ preserve_recent = 10    # recent messages that are never summarized
 # match = "edit"
 # command = "cargo fmt --quiet || true"
 
+[gateway]
+idle_timeout_secs = 1800      # release inactive workers; history stays on disk
+
 [gateway.telegram]
 enabled = false
 token_env = "TELEGRAM_BOT_TOKEN"

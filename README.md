@@ -30,6 +30,9 @@ The AWS providers pull in the AWS SDK and are optional:
 cargo install --path . --features bedrock          # also: mantle
 ```
 
+The `gateway` feature is enabled by default. For a smaller CLI-only build with both standard
+providers, use `cargo install --path . --no-default-features --features anthropic,openai`.
+
 ## Usage
 
 ```bash
@@ -96,7 +99,11 @@ everything else (MCP tools included). Order: plan mode, `deny`, `allow`, `defaul
 - Where there is nobody to ask (`-p`, HTTP, heartbeat), what `allow` does not cover is denied. On
   Telegram the confirmation is asked in the chat.
 - `--yolo` skips confirmations; `deny` rules still apply.
-- The workspace folder is always writable: it is the agent's memory.
+- A path-specific `read` denial also excludes the path from `grep`, `glob`, `write` and `edit`.
+  Recursive searches filter each entry. A bare `read` denial disables just that tool.
+- Workspace writes need no confirmation, but plan mode and explicit denials still apply.
+- A global `permissions.deny` list replaces the built-in list. Project and extra-file denials
+  extend that global list, or the built-in defaults when the global list is absent.
 
 The rules are a filter on commands, not a sandbox: to run untrusted code, use a container.
 
@@ -142,6 +149,13 @@ Each session is an append-only JSONL file in `~/.trama/sessions`. When the conte
 the window, the oldest messages are summarized by the `compact` model; the file still keeps the
 whole story, and a resume starts from the compacted state.
 
+Transcripts can contain prompts, model responses and tool results. They are not automatically
+deleted or encrypted. On Unix, trama creates its own directories with mode `0700` and new
+transcripts, templates, trust files and history with `0600`. Existing files are not migrated.
+To remove a conversation, stop the gateway or exit the session and delete its JSONL file
+(including any archived copies) from `~/.trama/sessions`. REPL input history is stored separately
+in `~/.trama/history`; deleting it clears the terminal history, not workspace memory.
+
 ## Hooks and commands
 
 ```toml
@@ -160,6 +174,9 @@ A `review.md` file in `~/.trama/commands` or `<project>/.trama/commands` becomes
 ## Gateway
 
 ```toml
+[gateway]
+idle_timeout_secs = 1800          # release inactive workers; must be positive
+
 [gateway.telegram]
 enabled = true
 allowed_users = [123456789]      # user ids; anyone else is ignored
@@ -182,7 +199,9 @@ curl -s localhost:8787/v1/messages -H 'content-type: application/json' \
 ```
 
 Each chat and each HTTP `session` has its own persistent session and its own queue: messages of
-one conversation run one at a time, different conversations run in parallel. In a chat, `!new`
+one conversation run one at a time, different conversations run in parallel. After 30 minutes
+of inactivity by default, the worker closes. The next message reloads its history from disk.
+In a chat, `!new`
 (or `/new` on Telegram) archives the session and starts a fresh one. A permission question is
 asked in the chat and waits for `yes` or `no`. The heartbeat does not call the model while
 `HEARTBEAT.md` holds only headings and comments, and forwards the answer only when there is
@@ -249,19 +268,22 @@ tests/             end-to-end tests on Strands' scripted model
 ## Tests
 
 ```bash
-cargo test
+cargo test --locked
+rustup component add llvm-tools-preview
+python3 scripts/coverage.py      # CI minimum: 80% of production lines
 ```
 
-The tests use no network and no keys: the model is Strands' `MockModel`, everything else is real
+The tests use no external services or keys: the model is Strands' `MockModel` or a local
+OpenAI-compatible streaming fixture, everything else is real
 (tools, permissions, hooks, skills, transcripts, HTTP on loopback, a Python stdio MCP server).
-Slack runs against a fake Web API and WebSocket.
+Slack runs against a fake Web API and WebSocket. Telegram uses a local fake Bot API.
 
 What the tests do not cover:
 
 - No test calls a real model. The path was run by hand against a local OpenAI-compatible server.
 - No test talks to the real Slack or Telegram.
-- The interactive terminal is checked by hand through a pseudo-terminal, not in the suite.
-- Nothing measures behaviour under load.
+- The suite exercises piped REPL input, not terminal-specific key handling.
+- Tests cover queue saturation and large inputs, not sustained production load.
 
 ## Known limits
 
@@ -269,4 +291,5 @@ What the tests do not cover:
 - Chat channels handle text only, in direct messages only: no files, no channels or group chats.
 - Heartbeat alerts go to Telegram (`notify_chat_id`) or to the log; not yet to Slack.
 - There are no jobs scheduled at fixed times; the heartbeat covers periodic checks.
-- The gateway never unloads idle queues: it is meant for personal use, not multi-tenant.
+- The gateway is for personal use, not multi-tenant. The queue limit is per conversation,
+  not a global limit on active conversations.
