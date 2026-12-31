@@ -132,6 +132,22 @@ fn normalize(path: &Path) -> String {
     out.to_string_lossy().into_owned()
 }
 
+// Writes can name a new file or directory. Resolve the existing part before
+// comparing the destination with the workspace and the configured path rules.
+fn destination(path: &Path) -> PathBuf {
+    for parent in path.ancestors() {
+        if let Ok(resolved) = parent.canonicalize() {
+            let suffix = path.strip_prefix(parent).expect("ancestor");
+            return if suffix.as_os_str().is_empty() {
+                resolved
+            } else {
+                PathBuf::from(normalize(&resolved.join(suffix)))
+            };
+        }
+    }
+    PathBuf::from(normalize(path))
+}
+
 /// Splits a shell command at `&&`, `||`, `;`, `|`, `&` and newlines. Quotes are not parsed: a
 /// separator inside a string yields extra parts, which can only make the verdict stricter.
 pub fn split_command(command: &str) -> Vec<&str> {
@@ -183,7 +199,7 @@ impl Rules {
 
     #[must_use]
     pub fn with_writable(mut self, dir: PathBuf) -> Self {
-        self.writable.push(dir);
+        self.writable.push(destination(&self.cwd.join(dir)));
         self
     }
 
@@ -202,12 +218,19 @@ impl Rules {
 
     pub fn evaluate(&self, tool: &str, input: &Value, session_allow: &[Rule]) -> Verdict {
         let subject = subject(tool, input, &self.cwd);
+        let destination = PATH_TOOLS.contains(&tool).then(|| {
+            let path = input
+                .get("path")
+                .and_then(Value::as_str)
+                .map_or_else(|| self.cwd.clone(), |path| self.cwd.join(path));
+            destination(&path)
+        });
         let is_shell = SHELL_TOOLS.contains(&tool);
         let parts = if is_shell { split_command(&subject) } else { Vec::new() };
 
         let denied = |rule: &Rule| rule.matches(tool, &subject) || parts.iter().any(|part| rule.matches(tool, part));
-        let blocked = if PATH_TOOLS.contains(&tool) {
-            self.path_denied(tool, Path::new(&subject))
+        let blocked = if let Some(path) = &destination {
+            self.path_denied(tool, Path::new(&subject)) || self.path_denied(tool, path)
         } else {
             self.deny.iter().any(denied)
         };
@@ -222,7 +245,11 @@ impl Rules {
         if is_shell && parts.is_empty() && input.get("mode").and_then(Value::as_str) == Some("restart") {
             return Verdict::Allow;
         }
-        if matches!(tool, "write" | "edit") && self.writable.iter().any(|dir| Path::new(&subject).starts_with(dir)) {
+        if matches!(tool, "write" | "edit")
+            && destination
+                .as_ref()
+                .is_some_and(|path| self.writable.iter().any(|dir| path.starts_with(dir)))
+        {
             return Verdict::Allow;
         }
 
@@ -235,7 +262,12 @@ impl Rules {
                     && !has_shell_escape(&subject)
                     && parts.iter().all(|part| rules().any(|rule| rule.matches(tool, part))))
         } else {
-            rules().any(|rule| rule.matches(tool, &subject))
+            rules().any(|rule| {
+                rule.matches(tool, &subject)
+                    && destination
+                        .as_ref()
+                        .is_none_or(|path| rule.matches(tool, &path.to_string_lossy()))
+            })
         };
         if allowed {
             return Verdict::Allow;
@@ -552,6 +584,22 @@ mod tests {
         assert_eq!(r.evaluate("write", &inside, &[]), Verdict::Allow);
         assert!(matches!(r.evaluate("write", &outside, &[]), Verdict::Deny(_)));
         assert!(matches!(r.evaluate("write", &sneaky, &[]), Verdict::Deny(_)));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn workspace_writes_use_the_resolved_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let other = root.join("other");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(other, workspace.join("linked")).unwrap();
+        let rules = rules(&[], &[], DefaultPolicy::Ask).with_writable(workspace.clone());
+        let evaluate = |path: &str| rules.evaluate("write", &json!({"path":workspace.join(path)}), &[]);
+        assert_eq!(evaluate("memory/new.md"), Verdict::Allow);
+        assert_eq!(evaluate("linked/new.md"), Verdict::Ask);
     }
 
     #[test]

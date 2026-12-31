@@ -110,13 +110,18 @@ fn matcher(pattern: &str) -> Result<globset::GlobMatcher, ToolError> {
 }
 
 fn files(root: &Path, tool: &'static str, rules: Option<Arc<Rules>>) -> impl Iterator<Item = PathBuf> {
+    let resolved = root.canonicalize().ok().filter(|path| path != root);
+    let root_path = root.to_owned();
     WalkBuilder::new(root)
         .hidden(false)
         .filter_entry(move |entry| {
             entry.file_name() != ".git"
-                && rules
-                    .as_ref()
-                    .is_none_or(|rules| !rules.path_denied(tool, entry.path()))
+                && rules.as_ref().is_none_or(|rules| {
+                    !rules.path_denied(tool, entry.path())
+                        && resolved
+                            .as_ref()
+                            .is_none_or(|base| !rules.path_denied(tool, &base.join(relative(entry.path(), &root_path))))
+                })
         })
         .build()
         .filter_map(Result::ok)
