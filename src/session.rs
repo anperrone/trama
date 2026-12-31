@@ -5,8 +5,9 @@
 //! `compaction`, if any, and the messages after it, so the file keeps the full story while the
 //! agent restarts from the compacted one.
 
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::borrow::Cow;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
@@ -26,10 +27,10 @@ pub struct Meta {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
-enum Record {
+enum Record<'a> {
     Meta(Meta),
-    Message { message: Message },
-    Compaction { messages: Vec<Message> },
+    Message { message: Cow<'a, Message> },
+    Compaction { messages: Cow<'a, [Message]> },
 }
 
 /// Session ids become file names, so anything outside `[A-Za-z0-9_-]` is replaced.
@@ -87,11 +88,11 @@ impl SessionStore {
 
     /// Opens `id` for appending, creating it with a `meta` line when new.
     pub fn open(&self, id: &str, cwd: &Path, model: &str) -> Result<SessionLog> {
-        std::fs::create_dir_all(&self.dir).with_context(|| format!("cannot create {}", self.dir.display()))?;
+        crate::private_dir(&self.dir).with_context(|| format!("cannot create {}", self.dir.display()))?;
         let id = sanitize_id(id);
         let path = self.path(&id);
         let is_new = !path.exists();
-        let file = OpenOptions::new()
+        let file = crate::private_file()
             .create(true)
             .append(true)
             .open(&path)
@@ -117,15 +118,33 @@ impl SessionStore {
     pub fn load(&self, id: &str) -> Result<Vec<Message>> {
         let path = self.path(id);
         let file = File::open(&path).with_context(|| format!("session `{id}` not found ({})", path.display()))?;
+        let mut reader = BufReader::new(file);
+        // Scan large logs for checkpoints without deserializing superseded tool results.
         let mut messages = Vec::new();
-        for line in BufReader::new(file).lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
+        if reader.get_ref().metadata()?.len() > 1024 * 1024 {
+            let mut line = Vec::new();
+            let mut offset = 0;
+            let mut resume = 0;
+            loop {
+                line.clear();
+                let count = reader.read_until(b'\n', &mut line)?;
+                if count == 0 {
+                    break;
+                }
+                offset += count as u64;
+                if line.starts_with(br#"{"type":"compaction""#)
+                    && let Ok(Record::Compaction { messages: live }) = serde_json::from_slice(&line)
+                {
+                    messages = live.into_owned();
+                    resume = offset;
+                }
             }
-            match serde_json::from_str::<Record>(&line) {
-                Ok(Record::Message { message }) => messages.push(message),
-                Ok(Record::Compaction { messages: live }) => messages = live,
+            reader.seek(SeekFrom::Start(resume))?;
+        }
+        for line in reader.split(b'\n') {
+            match serde_json::from_slice::<Record>(&line?) {
+                Ok(Record::Message { message }) => messages.push(message.into_owned()),
+                Ok(Record::Compaction { messages: live }) => messages = live.into_owned(),
                 Ok(Record::Meta(_)) | Err(_) => {}
             }
         }
@@ -174,7 +193,10 @@ impl SessionStore {
         if !path.is_file() {
             return Ok(None);
         }
-        let archived = format!("{}-{}", sanitize_id(id), new_id());
+        let suffix = new_id();
+        let mut prefix = sanitize_id(id);
+        prefix.truncate(79 - suffix.len());
+        let archived = format!("{prefix}-{suffix}");
         std::fs::rename(&path, self.path(&archived))?;
         Ok(Some(archived))
     }
@@ -191,8 +213,12 @@ fn peek(path: &Path) -> (Option<Meta>, String) {
             Ok(Record::Message { message }) => {
                 let text = message.text();
                 if !text.trim().is_empty() {
-                    let preview: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                    return (meta, preview.chars().take(70).collect());
+                    let preview = text
+                        .split_whitespace()
+                        .flat_map(|word| word.chars().chain([' ']))
+                        .take(70)
+                        .collect::<String>();
+                    return (meta, preview.trim_end().to_owned());
                 }
             }
             _ => {}
@@ -218,7 +244,7 @@ impl SessionLog {
         &self.path
     }
 
-    fn append(&self, record: &Record) -> Result<()> {
+    fn append(&self, record: &Record<'_>) -> Result<()> {
         let mut line = serde_json::to_string(record)?;
         line.push('\n');
         let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
@@ -229,13 +255,13 @@ impl SessionLog {
 
     pub fn message(&self, message: &Message) -> Result<()> {
         self.append(&Record::Message {
-            message: message.clone(),
+            message: Cow::Borrowed(message),
         })
     }
 
     pub fn compaction(&self, messages: &[Message]) -> Result<()> {
         self.append(&Record::Compaction {
-            messages: messages.to_vec(),
+            messages: Cow::Borrowed(messages),
         })
     }
 }
@@ -243,6 +269,7 @@ impl SessionLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
 
     fn texts(messages: &[Message]) -> Vec<String> {
         messages.iter().map(Message::text).collect()
@@ -295,6 +322,24 @@ mod tests {
         // Nothing was deleted: the file still has the original messages.
         let raw = std::fs::read_to_string(log.path()).unwrap();
         assert_eq!(raw.lines().count(), 6);
+    }
+
+    #[test]
+    fn large_transcripts_resume_after_the_last_complete_checkpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(tmp.path());
+        let log = store.open("large", tmp.path(), "m/x").unwrap();
+        log.message(&Message::user("x".repeat(1_100_000))).unwrap();
+        log.compaction(&[Message::user("early")]).unwrap();
+        log.compaction(&[Message::user("latest")]).unwrap();
+        log.message(&Message::assistant("done")).unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(log.path())
+            .unwrap()
+            .write_all(br#"{"type":"compaction","messages":["#)
+            .unwrap();
+        assert_eq!(texts(&store.load("large").unwrap()), ["latest", "done"]);
     }
 
     #[test]

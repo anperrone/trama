@@ -130,6 +130,34 @@ async fn an_allowed_tool_runs_and_its_result_reaches_the_model() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
+async fn newly_created_agent_data_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    use trama::config::Home;
+    use trama::harness::init_home;
+    use trama::workspace::Workspace;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = Home(tmp.path().join("private"));
+    let workspace = Workspace::new(home.default_workspace());
+    let mut paths = init_home(&home, &workspace).unwrap();
+    home.trust(tmp.path()).unwrap();
+    paths.push(home.0.join("trusted.json"));
+    let store = trama::session::SessionStore::new(home.sessions_dir());
+    paths.push(store.open("test", tmp.path(), "local/test").unwrap().path().to_owned());
+    for path in paths {
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600, "{path:?}");
+    }
+    for dir in [
+        home.0.clone(),
+        home.sessions_dir(),
+        home.default_workspace(),
+        workspace.dir().join("memory"),
+    ] {
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700, "{dir:?}");
+    }
+}
+
+#[tokio::test]
 async fn recursive_search_observes_file_exclusions() {
     let fx = Fixture::new("[permissions]\ndeny = ['read(private.txt)']\n");
     std::fs::write(fx.project.join("public.txt"), "sample public").unwrap();

@@ -9,6 +9,7 @@
 //! Project instructions (`AGENTS.md`, or `CLAUDE.md`, from the working directory upwards) are
 //! read too, so the same harness works as a personal agent and as a coding agent.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -60,7 +61,7 @@ impl Workspace {
     /// Creates the directory and any missing file from its template. Existing files are left
     /// alone. Returns the files created.
     pub fn init(&self) -> Result<Vec<PathBuf>> {
-        std::fs::create_dir_all(self.dir.join("memory"))
+        crate::private_dir(&self.dir.join("memory"))
             .with_context(|| format!("cannot create {}", self.dir.display()))?;
         let mut created = Vec::new();
         for (name, template) in [
@@ -71,7 +72,10 @@ impl Workspace {
         ] {
             let path = self.dir.join(name);
             if !path.exists() {
-                std::fs::write(&path, template)?;
+                crate::private_file()
+                    .create_new(true)
+                    .open(&path)?
+                    .write_all(template.as_bytes())?;
                 created.push(path);
             }
         }
@@ -85,8 +89,7 @@ impl Workspace {
     /// The heartbeat checklist, or `None` when the file is missing or has nothing but headings
     /// and comments, in which case the heartbeat costs no model call.
     pub fn heartbeat_tasks(&self) -> Option<String> {
-        let text = std::fs::read_to_string(self.heartbeat_file()).ok()?;
-        let body = strip_comments(&text);
+        let body = read_capped(&self.heartbeat_file())?;
         let has_tasks = body
             .lines()
             .map(str::trim)
@@ -135,12 +138,24 @@ fn section(out: &mut String, title: &str, body: &str) {
 }
 
 fn read_capped(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let text = strip_comments(&text);
+    let limit = MAX_SECTION_CHARS * 4;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let truncated = bytes.len() > limit;
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(e) if truncated && e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()]).ok()?,
+        Err(_) => return None,
+    };
+    let text = strip_comments(text);
     if text.trim().is_empty() {
         return None;
     }
-    if text.chars().count() <= MAX_SECTION_CHARS {
+    if !truncated && text.chars().nth(MAX_SECTION_CHARS).is_none() {
         return Some(text);
     }
     let mut cut: String = text.chars().take(MAX_SECTION_CHARS).collect();
@@ -312,6 +327,16 @@ mod tests {
         let text = read_capped(&path).unwrap();
         assert!(text.contains("[truncated: read"));
         assert!(text.len() < MAX_SECTION_CHARS + 200);
+    }
+
+    #[test]
+    fn byte_limit_preserves_multibyte_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("large.md");
+        std::fs::write(&path, "🌍".repeat(MAX_SECTION_CHARS + 5)).unwrap();
+        let text = read_capped(&path).unwrap();
+        assert_eq!(text.matches('🌍').count(), MAX_SECTION_CHARS);
+        assert!(text.contains("truncated"));
     }
 
     #[test]

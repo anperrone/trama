@@ -517,15 +517,19 @@ impl Conversation {
 
 /// Creates `~/.trama` with an example configuration and the workspace templates.
 pub fn init_home(home: &Home, workspace: &Workspace) -> Result<Vec<PathBuf>> {
-    std::fs::create_dir_all(&home.0)?;
+    use std::io::Write;
+    crate::private_dir(&home.0)?;
     let mut created = Vec::new();
     let config = home.config_file();
     if !config.exists() {
-        std::fs::write(&config, config::EXAMPLE)?;
+        crate::private_file()
+            .create_new(true)
+            .open(&config)?
+            .write_all(config::EXAMPLE.as_bytes())?;
         created.push(config);
     }
     for dir in [home.skills_dir(), home.commands_dir(), home.sessions_dir()] {
-        std::fs::create_dir_all(dir)?;
+        crate::private_dir(&dir)?;
     }
     created.extend(workspace.init()?);
     Ok(created)

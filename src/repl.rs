@@ -342,7 +342,9 @@ pub async fn run(harness: Arc<Harness>, options: RunOptions) -> Result<()> {
         repl.turn(&prompt).await;
     }
 
-    let _ = editor.save_history(&history);
+    if crate::private_file().create(true).append(true).open(&history).is_ok() {
+        let _ = editor.save_history(&history);
+    }
     println!(
         "{DIM}  session saved: trama --resume {}{RESET}",
         repl.conversation.session_id()

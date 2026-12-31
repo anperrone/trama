@@ -401,8 +401,12 @@ impl Home {
         if !list.iter().any(|p| p == project) {
             list.push(project.to_path_buf());
         }
-        std::fs::create_dir_all(&self.0)?;
-        std::fs::write(self.trusted_file(), serde_json::to_string_pretty(&list)?)?;
+        crate::private_dir(&self.0)?;
+        let file = crate::private_file()
+            .create(true)
+            .truncate(true)
+            .open(self.trusted_file())?;
+        serde_json::to_writer_pretty(file, &list)?;
         Ok(())
     }
 }
