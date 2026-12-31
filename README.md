@@ -295,9 +295,9 @@ the same PR. Formatting and the RustSec audit run first, followed by three paral
 
 The release build runs only after all checks pass: Linux on every run, plus macOS on `main`.
 To reproduce the audit locally, install `cargo-audit` 0.23.0 and run `python3 scripts/audit.py`.
-The two existing unpatched findings (RUSTSEC-2026-0733 and RUSTSEC-2026-0543) are reported as
-warnings only for their exact locked versions. New findings, available fixes and audit errors
-fail the check.
+The existing unpatched finding (RUSTSEC-2026-0543) is reported as a warning only for the exact
+locked version. RUSTSEC-2026-0733 is patched to the reviewed upstream fix until a release contains
+it. New findings, available fixes and audit errors fail the check.
 
 ## Tests
 

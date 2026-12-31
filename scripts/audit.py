@@ -6,7 +6,6 @@ import subprocess
 
 # Match the exact locked versions. Retire exceptions when a fix becomes available.
 KNOWN = {
-    ("vulnerability", "RUSTSEC-2026-0733", "eventsource-stream", "0.2.3"),
     ("unmaintained", "RUSTSEC-2026-0543", "chrono", "0.4.46"),
 }
 
