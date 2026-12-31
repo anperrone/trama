@@ -17,7 +17,7 @@ It takes one idea from each of three harnesses:
 Needs Rust 1.96 or later.
 
 ```bash
-cargo install --path .
+cargo install --locked --path .
 trama init                       # creates ~/.trama with an example config and the workspace
 export ANTHROPIC_API_KEY=...
 trama check                      # shows what gets loaded, without using the network
@@ -27,11 +27,11 @@ trama                            # interactive session
 The AWS providers pull in the AWS SDK and are optional:
 
 ```bash
-cargo install --path . --features bedrock          # also: mantle
+cargo install --locked --path . --features bedrock          # also: mantle
 ```
 
 The `gateway` feature is enabled by default. For a smaller CLI-only build with both standard
-providers, use `cargo install --path . --no-default-features --features anthropic,openai`.
+providers, use `cargo install --locked --path . --no-default-features --features anthropic,openai`.
 
 ## Usage
 
@@ -264,6 +264,28 @@ src/
 examples-config/   sample mcp.json, skill and command
 tests/             end-to-end tests on Strands' scripted model
 ```
+
+## Build and CI
+
+Run `scripts/build.sh` from the repository root to build the locked release, smoke-test the
+binary and package it as `target/release/trama-<host>.tar.gz` with a `.sha256` checksum.
+The archive preserves executable permissions. CI uploads artifacts for 14 days; it does not
+publish a release.
+
+Pull requests, pushes to `main` and manual runs start CI. New commits cancel stale runs for
+the same PR. Formatting and the RustSec audit run first, followed by three parallel jobs:
+
+| Job | Checks |
+|---|---|
+| Stable, default features | Clippy, unit and integration tests with coverage, doctests |
+| Stable, all features | Clippy, unit and integration tests, documentation with warnings denied |
+| Rust 1.96.0 | Check all targets with all features; run the CLI-only tests without the gateway |
+
+The release build runs only after all checks pass: Linux on every run, plus macOS on `main`.
+To reproduce the audit locally, install `cargo-audit` 0.23.0 and run `python3 scripts/audit.py`.
+The two existing unpatched findings (RUSTSEC-2026-0733 and RUSTSEC-2026-0543) are reported as
+warnings only for their exact locked versions. New findings, available fixes and audit errors
+fail the check.
 
 ## Tests
 

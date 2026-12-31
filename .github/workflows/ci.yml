@@ -3,48 +3,106 @@ name: CI
 on:
   pull_request:
   push:
-    branches: ["**"]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push to the same branch replaces the run in progress; on main every commit is built.
+# Supersede stale PR revisions without cancelling main or manual runs.
 concurrency:
-  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  RUSTUP_TOOLCHAIN: stable
 
 jobs:
-  lint:
-    name: Format and clippy
+  preflight:
+    name: Format and dependency audit
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
-      - run: cargo check --all-targets --no-default-features --features anthropic,openai --locked
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
+      - run: cargo fmt --all --check
+      - name: Audit Cargo.lock with RustSec
+        shell: bash
+        run: |
+          version=0.23.0
+          tool="cargo-audit-x86_64-unknown-linux-gnu-v$version"
+          curl -fsSL --retry 3 "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$version/$tool.tgz" -o "$RUNNER_TEMP/audit.tgz"
+          echo "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  $RUNNER_TEMP/audit.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/audit.tgz" -C "$RUNNER_TEMP" "$tool/cargo-audit"
+          PATH="$RUNNER_TEMP/$tool:$PATH" python3 scripts/audit.py
 
-  test:
-    name: Test
+  verify:
+    name: Verify (${{ matrix.profile }})
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: default
+            toolchain: stable
+            components: clippy,llvm-tools-preview
+          - profile: all-features
+            toolchain: stable
+            components: clippy
+          - profile: msrv-and-cli
+            toolchain: "1.96.0"
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal --component llvm-tools-preview && rustup default stable
-      - uses: Swatinem/rust-cache@v2
-      - run: python3 scripts/coverage.py
-      - run: cargo test --doc --locked
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        env:
+          COMPONENTS: ${{ matrix.components }}
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update ${COMPONENTS:+--component "$COMPONENTS"}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.profile }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Clippy (default)
+        if: matrix.profile == 'default'
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Unit and integration tests with production coverage
+        if: matrix.profile == 'default'
+        run: python3 scripts/coverage.py
+      - name: Doctests
+        if: matrix.profile == 'default'
+        run: cargo test --locked --doc
+      - name: Clippy (all features)
+        if: matrix.profile == 'all-features'
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Test all providers and gateway
+        if: matrix.profile == 'all-features'
+        run: cargo test --locked --all-features --tests
+      - name: Check documentation
+        if: matrix.profile == 'all-features'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --all-features --no-deps
+      - name: Check minimum Rust version
+        if: matrix.profile == 'msrv-and-cli'
+        run: cargo check --locked --all-targets --all-features
+      - name: Test CLI without the gateway
+        if: matrix.profile == 'msrv-and-cli'
+        run: cargo test --locked --no-default-features --features anthropic,openai --tests
 
   build:
     name: Build (${{ matrix.os }})
-    needs: [lint, test]
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -53,14 +111,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked
-      - run: ./target/release/trama --version
-      - uses: actions/upload-artifact@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Release build, smoke test and package
+        run: scripts/build.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: trama-${{ runner.os }}-${{ runner.arch }}
-          path: target/release/trama
+          path: target/release/trama-*.tar.gz*
+          compression-level: 0
           if-no-files-found: error
           retention-days: 14
