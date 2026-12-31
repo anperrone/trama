@@ -75,7 +75,8 @@ async fn messages(
     if request.text.trim().is_empty() {
         return error(StatusCode::BAD_REQUEST, "`text` is empty");
     }
-    let session = format!("http-{}", sanitize_id(request.session.as_deref().unwrap_or("default")));
+    let name = request.session.as_deref().unwrap_or("default");
+    let session = sanitize_id(&format!("http-{}", name.strip_prefix("http-").unwrap_or(name)));
     // Nobody can confirm over HTTP: what no allow rule covers is denied.
     match state
         .lanes

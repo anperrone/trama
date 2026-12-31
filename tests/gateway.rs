@@ -278,6 +278,29 @@ async fn http_api_answers_and_keeps_sessions_apart() {
 }
 
 #[tokio::test]
+async fn http_returned_session_resumes_the_same_history() {
+    let fx = fixture().await;
+    let base = serve(&fx, None).await;
+    let client = reqwest::Client::new();
+    let mut session = "script".to_owned();
+    for _ in 0..2 {
+        fx.mock.add_turn(MockTurn::text("ok"));
+        let response: Value = client
+            .post(format!("{base}/v1/messages"))
+            .json(&json!({"text": "hello", "session": session}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(response["session"], "http-script");
+        session = response["session"].as_str().unwrap().to_owned();
+    }
+    assert_eq!(fx.mock.requests()[1].messages.len(), 3);
+}
+
+#[tokio::test]
 async fn http_internal_errors_keep_local_paths_private() {
     let fx = fixture().await;
     std::fs::write(fx.home.join("sessions"), "not a directory").unwrap();
