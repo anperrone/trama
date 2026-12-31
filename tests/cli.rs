@@ -82,7 +82,7 @@ fn invalid_input_exits_without_creating_a_transcript() {
 
 #[cfg(all(feature = "gateway", feature = "openai"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn headless_json_and_terminal_resume_the_same_local_conversation() {
+async fn headless_accepts_a_bom_and_terminal_resume_uses_the_same_conversation() {
     use axum::{Json, Router, routing::post};
     use serde_json::{Value, json};
 
@@ -105,7 +105,7 @@ async fn headless_json_and_terminal_resume_the_same_local_conversation() {
             let end = chunk(json!({}), json!("stop"));
             (
                 [("content-type", "text/event-stream")],
-                format!("data: {start}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+                format!("\u{feff}data: {start}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
             )
         }),
     );

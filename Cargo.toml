@@ -56,3 +56,7 @@ strip = true
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.192"
+
+[patch.crates-io]
+# RUSTSEC-2026-0733: no release contains the two-line UTF-8 BOM fix yet.
+eventsource-stream = { git = "https://github.com/jpopesculian/eventsource-stream", rev = "665393df292ced43b7932b67d54c79a68bebe301" }
