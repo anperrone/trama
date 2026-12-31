@@ -22,10 +22,10 @@ use crate::config::{DefaultPolicy, PermissionsConfig};
 
 /// `*` matches any run of characters, including none and including `/`.
 pub fn wild_match(pattern: &str, text: &str) -> bool {
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
+    if !pattern.contains('*') {
         return pattern == text;
     }
+    let parts: Vec<&str> = pattern.split('*').collect();
     let (first, last) = (parts[0], parts[parts.len() - 1]);
     if !text.starts_with(first) {
         return false;
@@ -134,20 +134,10 @@ fn normalize(path: &Path) -> String {
 
 /// Splits a shell command at `&&`, `||`, `;`, `|`, `&` and newlines. Quotes are not parsed: a
 /// separator inside a string yields extra parts, which can only make the verdict stricter.
-pub fn split_command(command: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    for ch in command.chars() {
-        if matches!(ch, ';' | '|' | '&' | '\n') {
-            parts.push(std::mem::take(&mut current));
-        } else {
-            current.push(ch);
-        }
-    }
-    parts.push(current);
-    parts
-        .into_iter()
-        .map(|part| part.trim().to_owned())
+pub fn split_command(command: &str) -> Vec<&str> {
+    command
+        .split([';', '|', '&', '\n'])
+        .map(str::trim)
         .filter(|part| !part.is_empty())
         .collect()
 }
@@ -201,13 +191,27 @@ impl Rules {
         &self.cwd
     }
 
+    // Path-specific read exclusions protect the same files through every file tool.
+    // A bare tool denial, in contrast, only disables that particular tool.
+    pub(crate) fn path_denied(&self, tool: &str, path: &Path) -> bool {
+        let path = path.to_string_lossy();
+        self.deny
+            .iter()
+            .any(|rule| rule.matches(tool, &path) || (rule.arg.is_some() && rule.matches("read", &path)))
+    }
+
     pub fn evaluate(&self, tool: &str, input: &Value, session_allow: &[Rule]) -> Verdict {
         let subject = subject(tool, input, &self.cwd);
         let is_shell = SHELL_TOOLS.contains(&tool);
         let parts = if is_shell { split_command(&subject) } else { Vec::new() };
 
         let denied = |rule: &Rule| rule.matches(tool, &subject) || parts.iter().any(|part| rule.matches(tool, part));
-        if self.deny.iter().any(denied) {
+        let blocked = if PATH_TOOLS.contains(&tool) {
+            self.path_denied(tool, Path::new(&subject))
+        } else {
+            self.deny.iter().any(denied)
+        };
+        if blocked {
             return Verdict::Deny(format!("blocked by a deny rule ({tool})"));
         }
 
@@ -335,12 +339,11 @@ impl PermissionGate {
                     .to_owned(),
             );
         }
-        let session = self
-            .session_allow
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        match self.rules.evaluate(tool, input, &session) {
+        let verdict = {
+            let session = self.session_allow.lock().unwrap_or_else(PoisonError::into_inner);
+            self.rules.evaluate(tool, input, &session)
+        };
+        match verdict {
             Verdict::Allow => return Ok(()),
             Verdict::Deny(reason) => return Err(reason),
             Verdict::Ask => {}
@@ -463,6 +466,18 @@ mod tests {
             r.evaluate("read", &json!({"path": "/work/proj/src/../.env"}), &[]),
             Verdict::Deny(_)
         ));
+    }
+
+    #[test]
+    fn file_exclusions_are_shared_without_disabling_unrelated_tools() {
+        let r = rules(&["*"], &["read(private/*)", "read"], DefaultPolicy::Ask);
+        for tool in PATH_TOOLS {
+            assert!(matches!(
+                r.evaluate(tool, &json!({"path":"private/data"}), &[]),
+                Verdict::Deny(_)
+            ));
+        }
+        assert_eq!(r.evaluate("glob", &json!({"path":"src"}), &[]), Verdict::Allow);
     }
 
     #[test]

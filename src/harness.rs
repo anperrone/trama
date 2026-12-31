@@ -186,7 +186,7 @@ impl Harness {
         let gate = PermissionGate::new(self.rules.clone(), spec.approver.clone(), spec.plan_mode.clone());
 
         let mut tools: Vec<ToolSource> = vec![read().into(), write().into(), edit().into(), bash().into()];
-        let search = Search::new(&self.cwd);
+        let search = Search::with_rules(self.rules.clone());
         if self.has_extra("grep") {
             tools.push(search.grep_tool().into());
         }

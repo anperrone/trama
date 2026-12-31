@@ -130,6 +130,26 @@ async fn an_allowed_tool_runs_and_its_result_reaches_the_model() {
 }
 
 #[tokio::test]
+async fn recursive_search_observes_file_exclusions() {
+    let fx = Fixture::new("[permissions]\ndeny = ['read(private.txt)']\n");
+    std::fs::write(fx.project.join("public.txt"), "sample public").unwrap();
+    std::fs::write(fx.project.join("private.txt"), "sample private").unwrap();
+    fx.script([
+        tool_use("grep", json!({"pattern":"sample"})),
+        tool_use("glob", json!({"pattern":"*.txt"})),
+        MockTurn::text("done"),
+    ]);
+    let mut conversation = fx.conversation("search", Arc::new(DenyApprover)).await;
+    conversation.turn("search", &mut quiet).await.unwrap();
+    let transcript = fx.request(2);
+    assert!(
+        transcript.contains("sample public") && transcript.matches("public.txt").count() >= 2,
+        "{transcript}"
+    );
+    assert!(!transcript.contains("private.txt"));
+}
+
+#[tokio::test]
 async fn an_uncovered_call_is_denied_without_a_terminal_and_never_runs() {
     let fx = Fixture::new("[permissions]\nallow = [\"read\"]\n");
     let marker = fx.project.join("marker");

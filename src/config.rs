@@ -437,6 +437,22 @@ pub fn load(home: &Home, project: &Path, trusted: bool, extra: Option<&Path>) ->
         merge(&mut merged, read_table(&global)?, "");
         report.files.push(global);
     }
+    // Project rules extend the global policy, including implicit defaults. An explicit
+    // global list (even an empty one) remains authoritative.
+    let perms = merged
+        .entry("permissions")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .context("permissions must be a table")?;
+    perms.entry("deny").or_insert_with(|| {
+        toml::Value::Array(
+            PermissionsConfig::default()
+                .deny
+                .into_iter()
+                .map(toml::Value::String)
+                .collect(),
+        )
+    });
 
     let local = project.join(".trama").join("config.toml");
     if local.is_file() {
@@ -624,6 +640,24 @@ mod tests {
         let (config, _) = load(&home, &project, true, None).unwrap();
         assert_eq!(config.models.default, "openai/b");
         assert_eq!(config.permissions.allow, ["read", "bash(cargo *)"]);
+    }
+
+    #[test]
+    fn project_denials_extend_implicit_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home(tmp.path().join("home"));
+        let project = tmp.path().join("project");
+        write(
+            &project.join(".trama/config.toml"),
+            "[permissions]\ndeny = ['bash']\nallow = ['edit']",
+        );
+        for trusted in [false, true] {
+            let (config, _) = load(&home, &project, trusted, None).unwrap();
+            let mut expected = PermissionsConfig::default().deny;
+            expected.push("bash".into());
+            assert_eq!(config.permissions.deny, expected);
+            assert_eq!(config.permissions.allow.contains(&"edit".into()), trusted);
+        }
     }
 
     #[test]

@@ -13,6 +13,8 @@ use ignore::WalkBuilder;
 use regex::RegexBuilder;
 use strands::{ToolError, tools};
 
+use crate::permissions::Rules;
+
 const MAX_GREP_MATCHES: usize = 200;
 const MAX_GLOB_RESULTS: usize = 500;
 const MAX_LINE_CHARS: usize = 300;
@@ -21,11 +23,22 @@ const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// File search rooted at the working directory. Both tools skip what `.gitignore` skips.
 pub struct Search {
     cwd: PathBuf,
+    rules: Option<Arc<Rules>>,
 }
 
 impl Search {
     pub fn new(cwd: impl Into<PathBuf>) -> Arc<Self> {
-        Arc::new(Self { cwd: cwd.into() })
+        Arc::new(Self {
+            cwd: cwd.into(),
+            rules: None,
+        })
+    }
+
+    pub(crate) fn with_rules(rules: Arc<Rules>) -> Arc<Self> {
+        Arc::new(Self {
+            cwd: rules.cwd().to_owned(),
+            rules: Some(rules),
+        })
     }
 
     fn root(&self, path: Option<String>) -> PathBuf {
@@ -54,8 +67,9 @@ impl Search {
         ignore_case: Option<bool>,
     ) -> Result<String, ToolError> {
         let root = self.root(path);
+        let rules = self.rules.clone();
         tokio::task::spawn_blocking(move || {
-            grep_blocking(&root, &pattern, include.as_deref(), ignore_case.unwrap_or(false))
+            grep_blocking(&root, &pattern, include.as_deref(), ignore_case.unwrap_or(false), rules)
         })
         .await
         .map_err(|error| ToolError::msg(format!("grep failed: {error}")))?
@@ -72,7 +86,8 @@ impl Search {
         path: Option<String>,
     ) -> Result<String, ToolError> {
         let root = self.root(path);
-        tokio::task::spawn_blocking(move || glob_blocking(&root, &pattern))
+        let rules = self.rules.clone();
+        tokio::task::spawn_blocking(move || glob_blocking(&root, &pattern, rules))
             .await
             .map_err(|error| ToolError::msg(format!("glob failed: {error}")))?
     }
@@ -92,10 +107,15 @@ fn matcher(pattern: &str) -> Result<globset::GlobMatcher, ToolError> {
         .map_err(|error| ToolError::msg(format!("invalid glob: {error}")))
 }
 
-fn files(root: &Path) -> impl Iterator<Item = PathBuf> {
+fn files(root: &Path, tool: &'static str, rules: Option<Arc<Rules>>) -> impl Iterator<Item = PathBuf> {
     WalkBuilder::new(root)
         .hidden(false)
-        .filter_entry(|entry| entry.file_name() != ".git")
+        .filter_entry(move |entry| {
+            entry.file_name() != ".git"
+                && rules
+                    .as_ref()
+                    .is_none_or(|rules| !rules.path_denied(tool, entry.path()))
+        })
         .build()
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
@@ -106,7 +126,13 @@ fn relative<'a>(path: &'a Path, root: &Path) -> &'a Path {
     path.strip_prefix(root).unwrap_or(path)
 }
 
-fn grep_blocking(root: &Path, pattern: &str, include: Option<&str>, ignore_case: bool) -> Result<String, ToolError> {
+fn grep_blocking(
+    root: &Path,
+    pattern: &str,
+    include: Option<&str>,
+    ignore_case: bool,
+    rules: Option<Arc<Rules>>,
+) -> Result<String, ToolError> {
     if !root.exists() {
         return Err(ToolError::msg(format!("{} does not exist", root.display())));
     }
@@ -118,7 +144,7 @@ fn grep_blocking(root: &Path, pattern: &str, include: Option<&str>, ignore_case:
 
     let mut out = Vec::new();
     let mut truncated = false;
-    'files: for path in files(root) {
+    'files: for path in files(root, "grep", rules) {
         if include
             .as_ref()
             .is_some_and(|glob| !glob.is_match(relative(&path, root)))
@@ -155,12 +181,12 @@ fn grep_blocking(root: &Path, pattern: &str, include: Option<&str>, ignore_case:
     Ok(out.join("\n"))
 }
 
-fn glob_blocking(root: &Path, pattern: &str) -> Result<String, ToolError> {
+fn glob_blocking(root: &Path, pattern: &str, rules: Option<Arc<Rules>>) -> Result<String, ToolError> {
     if !root.is_dir() {
         return Err(ToolError::msg(format!("{} is not a directory", root.display())));
     }
     let glob = matcher(pattern)?;
-    let mut found: Vec<(SystemTime, PathBuf)> = files(root)
+    let mut found: Vec<(SystemTime, PathBuf)> = files(root, "glob", rules)
         .filter(|path| glob.is_match(relative(path, root)))
         .map(|path| {
             let modified = std::fs::metadata(&path)
@@ -207,7 +233,7 @@ mod tests {
     #[test]
     fn grep_finds_matches_with_line_numbers_and_respects_gitignore() {
         let tmp = tree();
-        let out = grep_blocking(tmp.path(), "hello", None, false).unwrap();
+        let out = grep_blocking(tmp.path(), "hello", None, false, None).unwrap();
         assert!(out.contains("src/deep/lib.rs:1: pub fn hello() {}"), "{out}");
         assert!(out.contains("README.md:1: hello docs"), "{out}");
         assert!(!out.contains("target"), "{out}");
@@ -217,7 +243,7 @@ mod tests {
     #[test]
     fn grep_filters_by_glob_and_case() {
         let tmp = tree();
-        let out = grep_blocking(tmp.path(), "hello", Some("*.rs"), true).unwrap();
+        let out = grep_blocking(tmp.path(), "hello", Some("*.rs"), true, None).unwrap();
         assert!(out.contains("src/main.rs:2:"), "{out}");
         assert!(!out.contains("README.md"), "{out}");
     }
@@ -226,21 +252,21 @@ mod tests {
     fn grep_reports_no_matches_and_bad_patterns() {
         let tmp = tree();
         assert_eq!(
-            grep_blocking(tmp.path(), "zzz_nothing", None, false).unwrap(),
+            grep_blocking(tmp.path(), "zzz_nothing", None, false, None).unwrap(),
             "No matches."
         );
-        assert!(grep_blocking(tmp.path(), "(", None, false).is_err());
-        assert!(grep_blocking(&tmp.path().join("missing"), "x", None, false).is_err());
+        assert!(grep_blocking(tmp.path(), "(", None, false, None).is_err());
+        assert!(grep_blocking(&tmp.path().join("missing"), "x", None, false, None).is_err());
     }
 
     #[test]
     fn glob_matches_at_any_depth_without_a_slash() {
         let tmp = tree();
-        let out = glob_blocking(tmp.path(), "*.rs").unwrap();
+        let out = glob_blocking(tmp.path(), "*.rs", None).unwrap();
         assert!(out.contains("src/main.rs") && out.contains("src/deep/lib.rs"), "{out}");
         assert!(!out.contains("target"), "{out}");
-        let top = glob_blocking(tmp.path(), "src/*.rs").unwrap();
+        let top = glob_blocking(tmp.path(), "src/*.rs", None).unwrap();
         assert!(top.contains("src/main.rs") && !top.contains("deep"), "{top}");
-        assert_eq!(glob_blocking(tmp.path(), "*.py").unwrap(), "No files found.");
+        assert_eq!(glob_blocking(tmp.path(), "*.py", None).unwrap(), "No files found.");
     }
 }
