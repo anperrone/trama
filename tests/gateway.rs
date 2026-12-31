@@ -119,6 +119,77 @@ async fn reset_archives_the_session_and_starts_clean() {
 }
 
 #[tokio::test]
+async fn reset_waits_for_queued_turns_and_reopens_cleanly() {
+    let fx = fixture().await;
+    let lanes = Lanes::new(fx.harness.clone());
+    fx.mock
+        .add_turn(MockTurn::text("first").with_delay(Duration::from_millis(30)));
+    fx.mock.add_turn(MockTurn::text("second"));
+    fx.mock.add_turn(MockTurn::text("fresh"));
+    let first = lanes
+        .enqueue("a", Channel::Http, Arc::new(DenyApprover), "one".into())
+        .await
+        .unwrap();
+    let second = lanes
+        .enqueue("a", Channel::Http, Arc::new(DenyApprover), "two".into())
+        .await
+        .unwrap();
+    lanes.reset("a").await.unwrap();
+    assert_eq!(first.await.unwrap().trim(), "first");
+    assert_eq!(second.await.unwrap().trim(), "second");
+    let archived = fx.harness.sessions.list().pop().unwrap();
+    assert!(archived.id.starts_with("a-"));
+    assert_eq!(fx.harness.sessions.load(&archived.id).unwrap().len(), 4);
+    send(&lanes, "a", "new").await;
+    assert_eq!(fx.mock.requests()[2].messages.len(), 1);
+}
+
+#[tokio::test]
+async fn idle_workers_release_their_approver_and_reload_history() {
+    let mut fx = fixture().await;
+    Arc::get_mut(&mut fx.harness).unwrap().config.gateway.idle_timeout_secs = Some(1);
+    let lanes = Lanes::new(fx.harness.clone());
+    fx.mock.add_turn(MockTurn::text("one"));
+    fx.mock.add_turn(MockTurn::text("two"));
+    let approver = Arc::new(DenyApprover);
+    let weak = Arc::downgrade(&approver);
+    lanes
+        .send("a", Channel::Http, approver, "remember".into())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while weak.upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    send(&lanes, "a", "next").await;
+    assert_eq!(fx.mock.requests()[1].messages.len(), 3);
+}
+
+#[tokio::test]
+async fn full_queues_reject_work_without_waiting_for_a_turn() {
+    let fx = fixture().await;
+    let lanes = Lanes::new(fx.harness.clone());
+    // The current-thread executor cannot run the worker until this task yields.
+    for _ in 0..32 {
+        drop(
+            lanes
+                .enqueue("a", Channel::Http, Arc::new(DenyApprover), "wait".into())
+                .await
+                .unwrap(),
+        );
+    }
+    assert!(
+        lanes
+            .enqueue("a", Channel::Http, Arc::new(DenyApprover), "extra".into())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn a_lane_that_fails_to_start_reports_and_recovers() {
     let fx = fixture().await;
     // Make the sessions directory unusable, then fix it.
@@ -203,6 +274,23 @@ async fn http_api_answers_and_keeps_sessions_apart() {
         .await
         .unwrap();
     assert_eq!(empty.status(), 400);
+}
+
+#[tokio::test]
+async fn http_internal_errors_keep_local_paths_private() {
+    let fx = fixture().await;
+    std::fs::write(fx.home.join("sessions"), "not a directory").unwrap();
+    let response = reqwest::Client::new()
+        .post(format!("{}/v1/messages", serve(&fx, None).await))
+        .json(&json!({"text":"hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 500);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"could not process message"})
+    );
 }
 
 #[tokio::test]

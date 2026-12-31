@@ -31,7 +31,8 @@ pub fn split_message(text: &str, limit: usize) -> Vec<String> {
         return vec!["(no reply)".to_owned()];
     }
     let mut parts = Vec::new();
-    let mut rest: Vec<char> = text.chars().collect();
+    let chars: Vec<char> = text.chars().collect();
+    let mut rest = chars.as_slice();
     while rest.len() > limit {
         let window = &rest[..limit];
         let cut = window
@@ -40,9 +41,9 @@ pub fn split_message(text: &str, limit: usize) -> Vec<String> {
             .filter(|at| *at > limit / 2)
             .map_or(limit, |at| at + 1);
         parts.push(rest[..cut].iter().collect::<String>().trim_end().to_owned());
-        rest.drain(..cut);
+        rest = &rest[cut..];
     }
-    parts.push(rest.into_iter().collect());
+    parts.push(rest.iter().collect());
     parts.retain(|part| !part.trim().is_empty());
     parts
 }
@@ -155,11 +156,15 @@ impl Chat {
             }
             // Slack keeps a leading slash for its own commands, hence `!new`.
             "/new" | "!new" => {
-                let outcome = match self.lanes.reset(key).await {
-                    Ok(()) => "New session.".to_owned(),
-                    Err(error) => format!("Error: {error:#}"),
-                };
-                let _ = reply.send(&outcome).await;
+                let queued = self.lanes.enqueue_reset(key).await;
+                tokio::spawn(async move {
+                    let result = match queued {
+                        Ok(answer) => answer.await,
+                        Err(error) => Err(error),
+                    };
+                    let outcome = result.map_or_else(|e| format!("Error: {e:#}"), |_| "New session.".to_owned());
+                    let _ = reply.send(&outcome).await;
+                });
                 return;
             }
             _ => {}

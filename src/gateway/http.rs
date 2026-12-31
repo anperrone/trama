@@ -86,7 +86,10 @@ async fn messages(
             StatusCode::OK,
             Json(json!({"session": session, "reply": reply.trim_end()})),
         ),
-        Err(failure) => error(StatusCode::INTERNAL_SERVER_ERROR, format!("{failure:#}")),
+        Err(failure) => {
+            super::log(&format!("http: {failure:#}"));
+            error(StatusCode::INTERNAL_SERVER_ERROR, "could not process message")
+        }
     }
 }
 
@@ -101,6 +104,10 @@ pub fn router(lanes: Arc<Lanes>, token: Option<String>) -> Router {
 }
 
 pub async fn serve(listener: TcpListener, lanes: Arc<Lanes>, token: Option<String>) {
+    if token.as_deref().is_none_or(str::is_empty) && !listener.local_addr().is_ok_and(|addr| addr.ip().is_loopback()) {
+        super::log("http: refusing to serve a non-loopback listener without a token");
+        return;
+    }
     if let Err(failure) = axum::serve(listener, router(lanes, token)).await {
         super::log(&format!("http: {failure}"));
     }

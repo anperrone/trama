@@ -252,6 +252,8 @@ fn star() -> String {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GatewayConfig {
+    /// Release an idle conversation after this many seconds (default: 30 minutes).
+    pub idle_timeout_secs: Option<u64>,
     pub telegram: TelegramConfig,
     pub slack: SlackConfig,
     pub http: HttpConfig,
@@ -575,9 +577,19 @@ fn validate(config: &Config) -> Result<()> {
         "gateway.heartbeat.every_minutes must be > 0"
     );
     let http = &config.gateway.http;
+    anyhow::ensure!(
+        config.gateway.idle_timeout_secs != Some(0),
+        "gateway.idle_timeout_secs must be > 0"
+    );
     if http.enabled && http.token_env.is_none() {
-        let loopback =
-            http.bind.starts_with("127.") || http.bind.starts_with("localhost:") || http.bind.starts_with("[::1]");
+        let loopback = http
+            .bind
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|addr| addr.ip().is_loopback())
+            || http
+                .bind
+                .strip_prefix("localhost:")
+                .is_some_and(|port| port.parse::<u16>().is_ok());
         anyhow::ensure!(
             loopback,
             "gateway.http.bind = \"{}\" exposes the agent on the network: set gateway.http.token_env",
@@ -685,6 +697,12 @@ mod tests {
         let mut config = Config::default();
         config.gateway.http.enabled = true;
         config.gateway.http.bind = "0.0.0.0:8787".to_owned();
+        assert!(validate(&config).is_err());
+        for bind in ["localhost:8787", "[::1]:8787", "127.0.0.1:0"] {
+            config.gateway.http.bind = bind.to_owned();
+            validate(&config).unwrap();
+        }
+        config.gateway.http.bind = "127.example.org:8787".to_owned();
         assert!(validate(&config).is_err());
         config.gateway.http.token_env = Some("TRAMA_HTTP_TOKEN".to_owned());
         assert!(validate(&config).is_ok());

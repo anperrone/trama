@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::harness::{AgentSpec, Conversation, Harness, quiet};
@@ -27,22 +27,32 @@ pub use chat::{Chat, Pending, Reply, split_message};
 /// The token an idle heartbeat answers with; such an answer is not forwarded to anyone.
 pub const HEARTBEAT_OK: &str = "HEARTBEAT_OK";
 
-struct Job {
-    text: String,
-    reply: oneshot::Sender<Result<String>>,
+enum Job {
+    Turn {
+        text: String,
+        reply: oneshot::Sender<Result<String>>,
+    },
+    Reset(oneshot::Sender<Result<()>>),
 }
+
+struct Lane {
+    sender: mpsc::Sender<Job>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+type Workers = Mutex<HashMap<String, Lane>>;
 
 /// Routes messages to per-conversation workers.
 pub struct Lanes {
     harness: Arc<Harness>,
-    lanes: Mutex<HashMap<String, mpsc::Sender<Job>>>,
+    lanes: Arc<Workers>,
 }
 
 impl Lanes {
     pub fn new(harness: Arc<Harness>) -> Arc<Self> {
         Arc::new(Self {
             harness,
-            lanes: Mutex::new(HashMap::new()),
+            lanes: Arc::default(),
         })
     }
 
@@ -63,73 +73,113 @@ impl Lanes {
     ) -> Result<impl Future<Output = Result<String>> + Send + 'static + use<>> {
         let key = sanitize_id(key);
         let (reply, answer) = oneshot::channel();
-        let mut job = Job { text, reply };
-        // A worker that died leaves a closed queue behind: replace it once rather than failing
-        // forever.
-        for _ in 0..2 {
-            let sender = {
-                let mut lanes = self.lanes.lock().await;
-                lanes
-                    .entry(key.clone())
-                    .or_insert_with(|| spawn_lane(self.harness.clone(), key.clone(), channel.clone(), approver.clone()))
-                    .clone()
-            };
-            // Never wait for room: a receive loop stuck here could not deliver the answer to a
-            // permission question, which is what the lane may be waiting for.
-            match sender.try_send(job) {
-                Ok(()) => {
-                    return Ok(async move {
-                        answer
-                            .await
-                            .map_err(|_| anyhow!("session `{key}` closed without answering"))?
-                    });
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    bail!("session `{key}` has too many messages waiting; try again in a moment")
-                }
-                Err(mpsc::error::TrySendError::Closed(returned)) => {
-                    job = returned;
-                    self.lanes.lock().await.remove(&key);
-                }
-            }
+        let mut lanes = self.lanes.lock().await;
+        if lanes.get(&key).is_some_and(|lane| lane.sender.is_closed()) {
+            lanes.remove(&key);
         }
-        bail!("cannot start session `{key}`")
+        let lane = lanes.entry(key.clone()).or_insert_with(|| {
+            spawn_lane(
+                self.harness.clone(),
+                Arc::downgrade(&self.lanes),
+                key.clone(),
+                channel,
+                approver,
+            )
+        });
+        // Never wait here: the receive loop must stay free to deliver approvals.
+        lane.sender
+            .try_send(Job::Turn { text, reply })
+            .map_err(|_| anyhow!("session `{key}` has too many messages waiting; try again in a moment"))?;
+        Ok(async move {
+            answer
+                .await
+                .map_err(|_| anyhow!("session `{key}` closed without answering"))?
+        })
     }
 
     /// Ends the lane and archives its transcript, so the next message starts a fresh session.
     pub async fn reset(&self, key: &str) -> Result<()> {
+        self.enqueue_reset(key).await?.await
+    }
+
+    async fn enqueue_reset(&self, key: &str) -> Result<impl Future<Output = Result<()>> + Send + 'static + use<>> {
         let key = sanitize_id(key);
-        // Dropping the sender lets the worker finish what it has and stop.
-        self.lanes.lock().await.remove(&key);
-        self.harness.sessions.archive(&key)?;
-        Ok(())
+        let lanes = self.lanes.lock().await;
+        let (reply, answer) = oneshot::channel();
+        if let Some(lane) = lanes.get(&key).filter(|lane| !lane.sender.is_closed()) {
+            lane.sender
+                .try_send(Job::Reset(reply))
+                .map_err(|_| anyhow!("session `{key}` is busy; try again"))?;
+        } else {
+            self.harness.sessions.archive(&key)?;
+            let _ = reply.send(Ok(()));
+        }
+        Ok(async move { answer.await.context("session closed during reset")? })
+    }
+
+    async fn shutdown(&self) {
+        let workers = std::mem::take(&mut *self.lanes.lock().await);
+        for lane in workers.values() {
+            lane.worker.abort();
+        }
+        for lane in workers.into_values() {
+            let _ = lane.worker.await;
+        }
     }
 }
 
-fn spawn_lane(harness: Arc<Harness>, key: String, channel: Channel, approver: Arc<dyn Approver>) -> mpsc::Sender<Job> {
+fn spawn_lane(
+    harness: Arc<Harness>,
+    lanes: std::sync::Weak<Workers>,
+    key: String,
+    channel: Channel,
+    approver: Arc<dyn Approver>,
+) -> Lane {
     let (sender, mut queue) = mpsc::channel::<Job>(32);
-    tokio::spawn(async move {
+    let idle = Duration::from_secs(harness.config.gateway.idle_timeout_secs.unwrap_or(1800));
+    let worker = tokio::spawn(async move {
         let mut conversation: Option<Conversation> = None;
-        while let Some(job) = queue.recv().await {
+        loop {
+            let (text, reply) = match tokio::time::timeout(idle, queue.recv()).await {
+                Ok(Some(Job::Turn { text, reply })) => (text, reply),
+                Ok(Some(Job::Reset(reply))) => {
+                    if let Some(previous) = conversation.take() {
+                        previous.close().await;
+                    }
+                    let _ = reply.send(harness.sessions.archive(&key).map(|_| ()));
+                    continue;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    let Some(lanes) = lanes.upgrade() else { break };
+                    let mut lanes = lanes.lock().await;
+                    // Enqueue and eviction share the lock, so a just-arrived job cannot be lost.
+                    if !queue.is_empty() {
+                        continue;
+                    }
+                    lanes.remove(&key);
+                    break;
+                }
+            };
             if conversation.is_none() {
                 let spec = AgentSpec::new(channel.clone(), approver.clone());
                 match Conversation::open(harness.clone(), &key, spec) {
                     Ok(opened) => conversation = Some(opened),
                     Err(error) => {
-                        let _ = job.reply.send(Err(error));
+                        let _ = reply.send(Err(error));
                         continue;
                     }
                 }
             }
             let Some(active) = conversation.as_mut() else { continue };
-            let outcome = active.turn(&job.text, &mut quiet).await.map(|outcome| outcome.text);
-            let _ = job.reply.send(outcome);
+            let outcome = active.turn(&text, &mut quiet).await.map(|outcome| outcome.text);
+            let _ = reply.send(outcome);
         }
         if let Some(conversation) = conversation {
             conversation.close().await;
         }
     });
-    sender
+    Lane { sender, worker }
 }
 
 pub fn heartbeat_prompt(tasks: &str) -> String {
@@ -143,7 +193,7 @@ pub fn heartbeat_prompt(tasks: &str) -> String {
 /// Whether a heartbeat answer is worth forwarding.
 pub fn heartbeat_needs_attention(reply: &str) -> bool {
     let reply = reply.trim();
-    !reply.is_empty() && !reply.contains(HEARTBEAT_OK)
+    !reply.is_empty() && reply != HEARTBEAT_OK
 }
 
 async fn heartbeat(harness: Arc<Harness>, lanes: Arc<Lanes>, bot: Option<Arc<telegram::Bot>>) {
@@ -229,9 +279,14 @@ pub async fn run(harness: Arc<Harness>) -> Result<()> {
         tasks.spawn(slack::run(slack, chat, config.slack.clone()));
     }
     if config.http.enabled {
+        let token = http::token(&config.http)?;
         let listener = http::bind(&config.http).await?;
+        anyhow::ensure!(
+            token.is_some() || listener.local_addr()?.ip().is_loopback(),
+            "non-loopback HTTP requires a token"
+        );
         log(&format!("http: listening on {}", config.http.bind));
-        tasks.spawn(http::serve(listener, lanes.clone(), http::token(&config.http)?));
+        tasks.spawn(http::serve(listener, lanes.clone(), token));
     }
     if config.heartbeat.enabled {
         log(&format!("heartbeat: every {} minutes", config.heartbeat.every_minutes));
@@ -243,6 +298,7 @@ pub async fn run(harness: Arc<Harness>) -> Result<()> {
         Some(ended) = tasks.join_next() => log(&format!("a channel stopped: {ended:?}")),
     }
     tasks.shutdown().await;
+    lanes.shutdown().await;
     Ok(())
 }
 
@@ -254,7 +310,7 @@ mod tests {
     fn only_a_real_message_is_forwarded() {
         assert!(!heartbeat_needs_attention("HEARTBEAT_OK"));
         assert!(!heartbeat_needs_attention("  HEARTBEAT_OK\n"));
-        assert!(!heartbeat_needs_attention("All good. HEARTBEAT_OK"));
+        assert!(heartbeat_needs_attention("CI failed, not HEARTBEAT_OK"));
         assert!(!heartbeat_needs_attention(""));
         assert!(heartbeat_needs_attention("CI is red on main."));
     }

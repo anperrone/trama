@@ -39,6 +39,8 @@ struct Incoming {
 #[derive(Debug, Deserialize)]
 struct ChatRef {
     id: i64,
+    #[serde(rename = "type", default)]
+    kind: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,8 +134,10 @@ pub async fn run(bot: Arc<Bot>, chat: Arc<Chat>, config: TelegramConfig) {
             let (Some(text), Some(user)) = (message.text, message.from) else {
                 continue;
             };
+            if message.chat.kind != "private" {
+                continue;
+            }
             if !config.allowed_users.contains(&user.id) {
-                // Say nothing to strangers; the owner finds their id in the log.
                 log(&format!(
                     "telegram: ignored a message from user {} (not in allowed_users)",
                     user.id
@@ -147,5 +151,104 @@ pub async fn run(bot: Arc<Bot>, chat: Arc<Chat>, config: TelegramConfig) {
             let key = format!("telegram-{}", message.chat.id);
             chat.incoming(&key, Channel::Telegram, text, reply).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gateway::Lanes;
+    use crate::harness::{Harness, LoadOptions};
+    use axum::{Json, Router, routing::post};
+    use strands::testing::{MockModel, MockTurn};
+    use strands::types::{ContentBlock, ToolUseBlock};
+
+    #[tokio::test]
+    async fn only_private_allowed_messages_and_approvals_reach_the_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        std::fs::write(dir.join("config.toml"), "[skills]\nenabled = false").unwrap();
+        let mut harness = Harness::load(LoadOptions {
+            cwd: Some(dir.clone()),
+            home: Some(dir.clone()),
+            skip_mcp: true,
+            config: None,
+        })
+        .await
+        .unwrap();
+        let mock = Arc::new(MockModel::new());
+        let path = dir.join("approved.txt");
+        mock.add_turn(MockTurn::content([ContentBlock::ToolUse(ToolUseBlock::new(
+            "write",
+            "call",
+            json!({"path":path, "content":"approved"}),
+        ))]));
+        mock.add_turn(MockTurn::text("finished"));
+        harness.test_model = Some(mock.clone());
+        let chat = Chat::new(Lanes::new(Arc::new(harness)), Duration::from_secs(3));
+        let (posts, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        let (updates, batches) = tokio::sync::mpsc::channel::<Value>(2);
+        let batches = Arc::new(tokio::sync::Mutex::new(batches));
+        let app = Router::new()
+            .route(
+                "/getUpdates",
+                post(move || async move {
+                    let batch = batches.lock().await.recv().await;
+                    Json(json!({"ok":true,"result":batch}))
+                }),
+            )
+            .route(
+                "/sendMessage",
+                post(move |Json(body): Json<Value>| async move {
+                    posts.send(body).unwrap();
+                    Json(json!({"ok":true}))
+                }),
+            )
+            .route("/sendChatAction", post(|| async { Json(json!({"ok":true})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bot = Arc::new(Bot {
+            base: format!("http://{}", listener.local_addr().unwrap()),
+            http: reqwest::Client::new(),
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let worker = tokio::spawn(run(
+            bot,
+            chat,
+            TelegramConfig {
+                allowed_users: vec![1],
+                ..Default::default()
+            },
+        ));
+        let message = |id: i64, kind: &str, user: i64, text: &str| {
+            json!({
+                "update_id":id, "message":{"chat":{"id":1,"type":kind},"from":{"id":user},"text":text}
+            })
+        };
+        updates
+            .send(json!([
+                message(1, "group", 1, "ignored"),
+                message(2, "private", 2, "ignored"),
+                message(3, "private", 1, "write")
+            ]))
+            .await
+            .unwrap();
+        let question = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(question["text"].as_str().unwrap().contains("Permission needed"));
+        updates
+            .send(json!([message(4, "group", 1, "no"), message(5, "private", 1, "yes")]))
+            .await
+            .unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer["text"], "finished");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "approved");
+        assert_eq!(mock.requests().len(), 2);
+        worker.abort();
+        server.abort();
     }
 }
