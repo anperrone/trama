@@ -9,29 +9,22 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use anyhow::{Context, Result, anyhow};
 use futures::StreamExt;
 use serde_json::Value;
-use strands::conversation_manager::{
-    ProactiveCompression, SummarizingConversationManager, SummarizingConversationManagerConfig,
-};
 use strands::hooks::MessageAddedEvent;
-use strands::interventions::InterventionHandler;
 use strands::mcp::{McpClient, McpClientOptions, McpLoadServersOptions};
 use strands::models::Model;
-use strands::multiagent::ChildAgentBuilder;
 use strands::types::{Message, ToolResultStatus};
-use strands::vended_plugins::skills::{AgentSkills, AgentSkillsConfig, Skill, SkillLoadOptions};
-use strands::vended_plugins::todos::Todos;
-use strands::vended_tools::subagent::{MakeSubagentOptions, make_subagent};
-use strands::vended_tools::{bash::bash, edit::edit, read::read, web_fetch::web_fetch, write::write};
-use strands::{Agent, AgentStreamEvent, CancelHandle, ModelSource, ToolSource};
+use strands::vended_plugins::skills::{Skill, SkillLoadOptions};
+use strands::{Agent, AgentStreamEvent, CancelHandle};
 
 use crate::commands::Command;
 use crate::config::{self, Config, ConfigReport, Home};
 use crate::hooks::ShellHooks;
-use crate::models::{self, strands_error};
-use crate::permissions::{Approver, PermissionGate, Rules};
+use crate::models;
+use crate::permissions::{Approver, Rules};
 use crate::session::{SessionLog, SessionStore};
-use crate::tools::Search;
-use crate::workspace::{Channel, Workspace, system_prompt};
+use crate::workspace::{Channel, Workspace};
+
+mod agent;
 
 const PLAN_NOTE: &str = "[Plan mode is on. Investigate with read-only tools, then present a step-by-step plan and stop. \
 Change nothing until the user turns plan mode off.]";
@@ -69,6 +62,10 @@ pub struct LoadOptions {
 
 impl Harness {
     pub async fn load(options: LoadOptions) -> Result<Self> {
+        Self::load_with_model(options, None).await
+    }
+
+    pub async fn load_with_model(options: LoadOptions, model: Option<String>) -> Result<Self> {
         let home = match options.home {
             Some(dir) => Home(dir),
             None => Home::locate()?,
@@ -79,7 +76,10 @@ impl Harness {
         };
         let project = config::project_root(&cwd);
         let trusted = home.is_trusted(&project);
-        let (config, report) = config::load(&home, &project, trusted, options.config.as_deref())?;
+        let (mut config, report) = config::load(&home, &project, trusted, options.config.as_deref())?;
+        if let Some(model) = model {
+            config.models.default = model;
+        }
 
         let workspace = Workspace::new(config.workspace.dir.clone().unwrap_or_else(|| home.default_workspace()));
         let rules = Rules::new(&config.permissions, &cwd)?.with_writable(workspace.dir().to_path_buf());
@@ -176,99 +176,6 @@ impl Harness {
         found.into_iter().collect()
     }
 
-    fn has_extra(&self, name: &str) -> bool {
-        self.config.tools.extra.iter().any(|extra| extra == name)
-    }
-
-    /// Builds an agent for `spec`.
-    pub fn build_agent(self: &Arc<Self>, spec: &AgentSpec) -> Result<Agent> {
-        let is_child = spec.channel == Channel::Subagent;
-        let gate = PermissionGate::new(self.rules.clone(), spec.approver.clone(), spec.plan_mode.clone());
-
-        let mut tools: Vec<ToolSource> = vec![read().into(), write().into(), edit().into(), bash().into()];
-        let search = Search::with_rules(self.rules.clone());
-        if self.has_extra("grep") {
-            tools.push(search.grep_tool().into());
-        }
-        if self.has_extra("glob") {
-            tools.push(search.glob_tool().into());
-        }
-        if self.has_extra("web_fetch") {
-            tools.push(web_fetch().into());
-        }
-        // One level of delegation: a subagent does not get to spawn its own.
-        if self.has_extra("subagent") && !is_child {
-            tools.push(self.subagent_tool(spec)?.into());
-        }
-        tools.extend(self.mcp.iter().cloned().map(ToolSource::from));
-
-        let configured = &self.config.models;
-        let model = match &spec.model {
-            Some(model) => model,
-            None if is_child => configured.subagent(),
-            None => &configured.default,
-        };
-        models::check(&self.config, model)?;
-        let (model, compact) = match &self.test_model {
-            Some(test) => (ModelSource::Model(test.clone()), test.clone()),
-            None => (
-                models::source(&self.config, model)?,
-                models::build(&self.config, configured.compact())?,
-            ),
-        };
-
-        let compaction = &self.config.compaction;
-        let summarizer = SummarizingConversationManager::new(SummarizingConversationManagerConfig {
-            model: Some(compact),
-            summary_ratio: Some(compaction.summary_ratio),
-            preserve_recent_messages: Some(compaction.preserve_recent),
-            proactive_compression: Some(ProactiveCompression::Threshold(compaction.threshold)),
-            ..SummarizingConversationManagerConfig::default()
-        })
-        .map_err(strands_error)?;
-
-        let mut interventions: Vec<Arc<dyn InterventionHandler>> = Vec::new();
-        if !self.hooks.is_empty() {
-            interventions.push(self.hooks.clone());
-        }
-        interventions.push(Arc::new(gate));
-
-        let prompt = system_prompt(&self.workspace, &self.cwd, &spec.channel, spec.instructions.as_deref());
-        let mut builder = Agent::builder()
-            .name(if is_child { "trama-subagent" } else { "trama" })
-            .model(model)
-            .system_prompt(prompt)
-            .messages(spec.messages.clone())
-            .conversation_manager(summarizer)
-            .printer(false)
-            .tools(tools)
-            .interventions(interventions);
-        if !self.skill_dirs.is_empty() {
-            let skills = AgentSkillsConfig::builder().skills(self.skill_dirs.clone()).build();
-            builder = builder.plugins([AgentSkills::new(skills)]);
-        }
-        if self.has_extra("todo") {
-            builder = builder.plugins([Todos::default()]);
-        }
-        builder.build().map_err(strands_error)
-    }
-
-    fn subagent_tool(self: &Arc<Self>, parent: &AgentSpec) -> Result<impl Into<ToolSource> + use<>> {
-        let harness = self.clone();
-        let (approver, plan_mode) = (parent.approver.clone(), parent.plan_mode.clone());
-        let builder = ChildAgentBuilder::sync(move |child: &strands::multiagent::AgentSpec| {
-            let spec = AgentSpec {
-                plan_mode: plan_mode.clone(),
-                instructions: child.instructions.clone(),
-                ..AgentSpec::new(Channel::Subagent, approver.clone())
-            };
-            harness
-                .build_agent(&spec)
-                .map_err(|error| strands::Error::other(format!("{error:#}")))
-        });
-        make_subagent(MakeSubagentOptions::builder().builder(builder).max_depth(1).build()).map_err(strands_error)
-    }
-
     /// Disconnects the MCP servers. Call once, when the process is done with its agents.
     pub async fn shutdown(&self) {
         for client in &self.mcp {
@@ -361,11 +268,13 @@ impl Conversation {
             .model
             .clone()
             .unwrap_or_else(|| harness.config.models.default.clone());
-        if harness.sessions.exists(id) {
-            spec.messages = harness.sessions.load(id)?;
-        }
+        let messages = if harness.sessions.exists(id) {
+            harness.sessions.load(id)?
+        } else {
+            std::mem::take(&mut spec.messages)
+        };
         // Build first: a model that cannot be created should not leave an empty session behind.
-        let agent = harness.build_agent(&spec)?;
+        let agent = harness.build_with_history(&spec, messages)?;
         let log = harness.sessions.open(id, &harness.cwd, &model)?;
         let mut conversation = Self {
             harness,
@@ -445,12 +354,10 @@ impl Conversation {
         models::check(&self.harness.config, model)?;
         let mut spec = self.spec.clone();
         spec.model = Some(model.to_owned());
-        spec.messages = self.agent.messages().to_vec();
-        let agent = self.harness.build_agent(&spec)?;
+        let agent = self.harness.build_with_history(&spec, self.agent.messages().to_vec())?;
         let mut old = std::mem::replace(&mut self.agent, agent);
         let _ = old.shutdown().await;
         self.log_new_messages();
-        spec.messages = Vec::new();
         self.spec = spec;
         self.model = model.to_owned();
         Ok(())
