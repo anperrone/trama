@@ -268,11 +268,10 @@ impl Conversation {
             .model
             .clone()
             .unwrap_or_else(|| harness.config.models.default.clone());
-        let messages = if harness.sessions.exists(id) {
-            harness.sessions.load(id)?
-        } else {
-            std::mem::take(&mut spec.messages)
-        };
+        let mut messages = std::mem::take(&mut spec.messages);
+        if harness.sessions.exists(id) {
+            messages = harness.sessions.load(id)?;
+        }
         // Build first: a model that cannot be created should not leave an empty session behind.
         let agent = harness.build_with_history(&spec, messages)?;
         let log = harness.sessions.open(id, &harness.cwd, &model)?;

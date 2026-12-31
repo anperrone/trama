@@ -97,7 +97,7 @@ impl Lanes {
         })
     }
 
-    /// Ends the lane and archives its transcript, so the next message starts a fresh session.
+    /// Archives the transcript in queue order, so the next message starts a fresh session.
     pub async fn reset(&self, key: &str) -> Result<()> {
         self.enqueue_reset(key).await?.await
     }
@@ -305,6 +305,47 @@ pub async fn run(harness: Arc<Harness>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::harness::LoadOptions;
+    use strands::testing::{MockModel, MockTurn};
+
+    #[tokio::test]
+    async fn another_lane_can_finish_while_one_is_busy_and_shutdown_releases_both() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::write(root.join("config.toml"), "[skills]\nenabled = false").unwrap();
+        let mut harness = Harness::load(LoadOptions {
+            home: Some(root.clone()),
+            cwd: Some(root),
+            skip_mcp: true,
+            config: None,
+        })
+        .await
+        .unwrap();
+        let mock = Arc::new(MockModel::new());
+        mock.add_turn(MockTurn::text("slow").with_delay(Duration::from_secs(60)));
+        mock.add_turn(MockTurn::text("fast"));
+        harness.test_model = Some(mock.clone());
+        let lanes = Lanes::new(Arc::new(harness));
+        let waiting = lanes
+            .enqueue("slow", Channel::Http, Arc::new(DenyApprover), "one".into())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mock.requests().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let fast = lanes
+                .send("fast", Channel::Http, Arc::new(DenyApprover), "two".into())
+                .await
+                .unwrap();
+            assert_eq!(fast.trim(), "fast");
+            lanes.shutdown().await;
+            assert!(waiting.await.is_err());
+        })
+        .await
+        .unwrap();
+        assert!(lanes.lanes.lock().await.is_empty());
+    }
 
     #[test]
     fn only_a_real_message_is_forwarded() {
