@@ -1,2 +1,10 @@
 /target
+/blog/
+/.trama/
+/.mcp.json
+.env
+.env.*
+!.env.example
+*.pem
+*.key
 .claude/settings.local.json

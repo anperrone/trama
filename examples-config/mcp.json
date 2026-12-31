@@ -2,7 +2,7 @@
   "mcpServers": {
     "docs": {
       "command": "uvx",
-      "args": ["awslabs.aws-documentation-mcp-server@latest"]
+      "args": ["awslabs.aws-documentation-mcp-server==1.2.8"]
     },
     "remote": {
       "url": "https://example.com/mcp",

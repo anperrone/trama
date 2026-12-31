@@ -8,15 +8,17 @@ It takes one idea from each of three harnesses:
 
 | From | What |
 |---|---|
-| **Pi** | A small core: four always-on tools (`read`, `write`, `edit`, `bash`), a short system prompt, everything else opt-in. Model switching mid-session. |
+| **Pi** | Four always-on tools (`read`, `write`, `edit`, `bash`), a short system prompt and configurable extras. Model switching mid-session. |
 | **Claude Code** | Skills loaded on demand, MCP through `.mcp.json`, allow/deny permission rules with confirmation, hooks, subagents, slash commands, plan mode, session resume. |
 | **OpenClaw** | An always-on gateway with Telegram, Slack and an HTTP API, a periodic heartbeat, one queue per conversation, memory in markdown files the agent updates itself. |
 
 ## Install
 
-Needs Rust 1.96 or later.
+To build from source, install Rust 1.96 or later and run these commands:
 
 ```bash
+git clone https://github.com/anperrone/trama.git
+cd trama
 cargo install --locked --path .
 trama init                       # creates ~/.trama with an example config and the workspace
 export ANTHROPIC_API_KEY=...
@@ -76,8 +78,9 @@ Fallback uses Strands' `ModelRouter`. `/model` rebuilds the agent and keeps the 
 
 ## Tools
 
-Always on: `read`, `write`, `edit`, `bash` (Strands' own). In `tools.extra`: `grep` and `glob`
-(defined here, they respect `.gitignore`), `web_fetch`, `subagent`, `todo`.
+Always on: `read`, `write`, `edit`, `bash` (Strands' own). By default, `tools.extra` also enables
+`grep` and `glob` (both respect `.gitignore`), `web_fetch`, `subagent` and `todo`. Set `extra = []`
+under `[tools]` to disable all five, or list just the ones you want.
 
 ## Permissions
 
@@ -120,6 +123,10 @@ Files in Claude Code's `mcpServers` format: `~/.trama/mcp.json` and `<project>/.
 Transports: stdio, streamable HTTP and SSE; `${VARIABLE}` works inside values. Tools are prefixed
 with their server's name (`github_create_issue`). A server that fails to start costs only its own
 tools.
+
+The [example](examples-config/mcp.json) uses `uvx` to run a pinned AWS documentation server.
+Review the package before running it. Remove the `remote` example or replace its placeholder
+URL with a trusted endpoint before setting `EXAMPLE_MCP_TOKEN`.
 
 ## Trusted projects
 
@@ -198,6 +205,11 @@ curl -s localhost:8787/v1/messages -H 'content-type: application/json' \
   -d '{"text": "what time is it?", "session": "script"}'
 ```
 
+The HTTP response includes `session` and `reply`. Send the returned `session` unchanged on
+subsequent requests. For example, `script` returns `http-script`; either name resumes the same
+conversation. IDs are normalized to letters, digits, `_` and `-` and limited to 80 characters
+including the `http-` prefix. Choose distinct names within those limits.
+
 Each chat and each HTTP `session` has its own persistent session and its own queue: messages of
 one conversation run one at a time, different conversations run in parallel. After 30 minutes
 of inactivity by default, the worker closes. The next message reloads its history from disk.
@@ -268,8 +280,8 @@ tests/             end-to-end tests on Strands' scripted model
 ## Build and CI
 
 Run `scripts/build.sh` from the repository root to build the locked release, smoke-test the
-binary and package it as `target/release/trama-<host>.tar.gz` with a `.sha256` checksum.
-The archive preserves executable permissions. CI uploads artifacts for 14 days; it does not
+binary and package it as `target/release/trama-<version>-<host>.tar.gz` with a `.sha256` checksum.
+The archive includes the executable, README and license. CI uploads artifacts for 14 days; it does not
 publish a release.
 
 Pull requests, pushes to `main` and manual runs start CI. New commits cancel stale runs for
@@ -315,3 +327,8 @@ What the tests do not cover:
 - There are no jobs scheduled at fixed times; the heartbeat covers periodic checks.
 - The gateway is for personal use, not multi-tenant. The queue limit is per conversation,
   not a global limit on active conversations.
+
+## License and security
+
+Licensed under [Apache-2.0](LICENSE). See [SECURITY.md](SECURITY.md) for supported versions
+and private reporting instructions.

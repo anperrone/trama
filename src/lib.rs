@@ -1,7 +1,7 @@
 //! trama: an agent harness on the AWS Strands SDK for Rust.
 //!
 //! It borrows one idea from each of three harnesses:
-//! - from Pi, a small core: four tools, a short system prompt, everything else opt-in;
+//! - from Pi, a small core: four always-on tools, a short system prompt, configurable extras;
 //! - from Claude Code, the working surface: skills, MCP, permission rules, hooks, subagents,
 //!   slash commands, plan mode;
 //! - from OpenClaw, the always-on side: a gateway with messaging channels, a heartbeat, and
