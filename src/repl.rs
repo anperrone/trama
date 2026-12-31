@@ -346,7 +346,7 @@ pub async fn run(harness: Arc<Harness>, options: RunOptions) -> Result<()> {
         let _ = editor.save_history(&history);
     }
     println!(
-        "{DIM}  session saved: trama --resume {}{RESET}",
+        "{DIM}  resume with: trama --resume {}{RESET}",
         repl.conversation.session_id()
     );
     repl.conversation.close().await;

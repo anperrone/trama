@@ -297,6 +297,7 @@ impl Conversation {
         self.agent.add_hook(move |event: &mut MessageAddedEvent<'_>| {
             if let Err(error) = log.message(event.message()) {
                 eprintln!("[session] write failed: {error}");
+                return;
             }
             logged.fetch_add(1, Ordering::SeqCst);
         });
@@ -304,18 +305,17 @@ impl Conversation {
 
     /// Summarization rewrites history in place. When the live history no longer matches what was
     /// appended, record it whole so a resume starts from the compacted state.
-    fn log_compaction(&mut self) {
+    fn log_compaction(&mut self) -> Result<()> {
         let live = self.agent.messages();
         let first = live.first().map(|message| message.tracking_id().to_owned());
         let in_step =
             live.len() == self.logged.load(Ordering::SeqCst) && (self.first_id.is_none() || self.first_id == first);
         if !in_step {
-            if let Err(error) = self.log.compaction(live) {
-                eprintln!("[session] write failed: {error}");
-            }
+            self.log.compaction(live).context("cannot save session history")?;
             self.logged.store(live.len(), Ordering::SeqCst);
         }
         self.first_id = first;
+        Ok(())
     }
 
     pub fn session_id(&self) -> &str {
@@ -351,6 +351,7 @@ impl Conversation {
     /// can only be attached when an agent is built.
     pub async fn set_model(&mut self, model: &str) -> Result<()> {
         models::check(&self.harness.config, model)?;
+        self.log_compaction()?;
         let mut spec = self.spec.clone();
         spec.model = Some(model.to_owned());
         let agent = self.harness.build_with_history(&spec, self.agent.messages().to_vec())?;
@@ -402,7 +403,7 @@ impl Conversation {
             }
         }
         // Whatever happened, the transcript must match the history before anything else runs.
-        self.log_compaction();
+        self.log_compaction()?;
         if let Some(error) = failure {
             return Err(anyhow!("{error}"));
         }

@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
@@ -91,12 +91,16 @@ impl SessionStore {
         crate::private_dir(&self.dir).with_context(|| format!("cannot create {}", self.dir.display()))?;
         let id = sanitize_id(id);
         let path = self.path(&id);
-        let is_new = !path.exists();
-        let file = crate::private_file()
+        let mut file = crate::private_file()
             .create(true)
+            .read(true)
             .append(true)
             .open(&path)
             .with_context(|| format!("cannot open {}", path.display()))?;
+        let is_new = file.metadata()?.len() == 0;
+        if !is_new {
+            finish_line(&mut file)?;
+        }
         let log = SessionLog {
             id: id.clone(),
             path,
@@ -227,6 +231,17 @@ fn peek(path: &Path) -> (Option<Meta>, String) {
     (meta, String::new())
 }
 
+// Isolate a torn record without discarding a complete one that only lacks its newline.
+fn finish_line(file: &mut File) -> Result<()> {
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    if last[0] != b'\n' {
+        file.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
 /// An open transcript. Cheap to clone; clones append to the same file.
 #[derive(Debug, Clone)]
 pub struct SessionLog {
@@ -248,6 +263,10 @@ impl SessionLog {
         let mut line = serde_json::to_string(record)?;
         line.push('\n');
         let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(record, Record::Compaction { .. }) {
+            // A checkpoint can also be a retry after a partial write in this process.
+            finish_line(&mut file)?;
+        }
         // One write per record, so a crash can tear at most the last line.
         file.write_all(line.as_bytes())?;
         Ok(())
@@ -352,6 +371,28 @@ mod tests {
         file.write_all(b"{\"type\":\"message\",\"message\":{\"role\":\"us")
             .unwrap();
         assert_eq!(texts(&store.load("s").unwrap()), ["whole"]);
+        drop(file);
+        drop(log);
+
+        let resumed = store.open("s", Path::new("/w"), "m/x").unwrap();
+        resumed.message(&Message::user("after restart")).unwrap();
+        resumed.message(&Message::assistant("reply")).unwrap();
+        assert_eq!(texts(&store.load("s").unwrap()), ["whole", "after restart", "reply"]);
+    }
+
+    #[test]
+    fn reopening_preserves_a_complete_record_without_a_final_newline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(tmp.path());
+        let log = store.open("s", Path::new("/w"), "m/x").unwrap();
+        log.message(&Message::user("whole")).unwrap();
+        let file = OpenOptions::new().write(true).open(log.path()).unwrap();
+        file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+        drop(file);
+        drop(log);
+        let resumed = store.open("s", Path::new("/w"), "m/x").unwrap();
+        resumed.message(&Message::assistant("reply")).unwrap();
+        assert_eq!(texts(&store.load("s").unwrap()), ["whole", "reply"]);
     }
 
     #[test]
