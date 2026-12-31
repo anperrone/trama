@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use strands::hooks::{AfterToolCallEvent, BeforeToolCallEvent};
 use strands::interventions::{InterventionAction, InterventionHandler, InterventionResult};
 use strands::types::ToolResultContent;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::config::{HookEntry, HooksConfig};
@@ -22,6 +22,7 @@ use crate::permissions::wild_match;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const BLOCK_EXIT_CODE: i32 = 2;
+const MAX_STDERR_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum HookOutcome {
@@ -69,20 +70,32 @@ impl ShellHooks {
             Ok(child) => child,
             Err(error) => return HookOutcome::Failed(format!("`{}`: {error}", entry.command)),
         };
-        if let Some(mut stdin) = child.stdin.take() {
-            // A hook that does not read stdin closes the pipe; that is not an error.
-            let _ = stdin.write_all(payload.to_string().as_bytes()).await;
-        }
-        let output = match tokio::time::timeout(self.timeout(), child.wait_with_output()).await {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let exchange = async {
+            // Drain stderr while writing: a hook may fill its output pipe before reading stdin.
+            let write = async move {
+                let _ = stdin.write_all(payload.to_string().as_bytes()).await;
+            };
+            let read = async {
+                let mut bytes = Vec::new();
+                (&mut stderr).take(MAX_STDERR_BYTES).read_to_end(&mut bytes).await?;
+                tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
+                std::io::Result::Ok(bytes)
+            };
+            let (_, status, bytes) = tokio::join!(write, child.wait(), read);
+            std::io::Result::Ok((status?, bytes?))
+        };
+        let (status, bytes) = match tokio::time::timeout(self.timeout(), exchange).await {
             Ok(Ok(output)) => output,
             Ok(Err(error)) => return HookOutcome::Failed(format!("`{}`: {error}", entry.command)),
             Err(_) => return HookOutcome::Failed(format!("`{}`: timed out after {:?}", entry.command, self.timeout())),
         };
-        if output.status.success() {
+        if status.success() {
             return HookOutcome::Ok;
         }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        if output.status.code() == Some(BLOCK_EXIT_CODE) {
+        let stderr = String::from_utf8_lossy(&bytes).trim().to_owned();
+        if status.code() == Some(BLOCK_EXIT_CODE) {
             let reason = if stderr.is_empty() {
                 format!("blocked by hook `{}`", entry.command)
             } else {
@@ -90,7 +103,7 @@ impl ShellHooks {
             };
             return HookOutcome::Block(reason);
         }
-        HookOutcome::Failed(format!("`{}` exited with {}: {stderr}", entry.command, output.status))
+        HookOutcome::Failed(format!("`{}` exited with {status}: {stderr}", entry.command))
     }
 
     /// Runs the `pre_tool` hooks for `tool`, in order, stopping at the first that blocks.
@@ -206,6 +219,28 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let h = hooks(&[("*", "exit 1"), ("*", "sleep 30")], &[], tmp.path());
         assert_eq!(h.pre_tool("bash", &json!({})).await, HookOutcome::Ok);
+    }
+
+    #[tokio::test]
+    async fn timeout_includes_blocked_stdin_and_stderr_is_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = hooks(
+            &[
+                ("*", "sleep 10"),
+                ("*", "head -c 131072 /dev/zero >&2; cat >/dev/null; exit 2"),
+            ],
+            &[],
+            tmp.path(),
+        );
+        h.config.timeout_secs = Some(1);
+        let input = json!({"text":"a".repeat(2_000_000)});
+        let result = tokio::time::timeout(Duration::from_secs(4), h.run(&h.config.pre_tool[0], &input))
+            .await
+            .unwrap();
+        assert!(matches!(result, HookOutcome::Failed(reason) if reason.contains("timed out")));
+        assert!(
+            matches!(h.run(&h.config.pre_tool[1], &input).await, HookOutcome::Block(reason) if reason.len() == MAX_STDERR_BYTES as usize)
+        );
     }
 
     #[tokio::test]
