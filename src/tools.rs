@@ -4,6 +4,8 @@
 //! `tools.extra`: `web_fetch`, `subagent` and `todo` from Strands, and `grep` and `glob`, which
 //! Strands does not ship and are defined here.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -186,23 +188,29 @@ fn glob_blocking(root: &Path, pattern: &str, rules: Option<Arc<Rules>>) -> Resul
         return Err(ToolError::msg(format!("{} is not a directory", root.display())));
     }
     let glob = matcher(pattern)?;
-    let mut found: Vec<(SystemTime, PathBuf)> = files(root, "glob", rules)
-        .filter(|path| glob.is_match(relative(path, root)))
-        .map(|path| {
-            let modified = std::fs::metadata(&path)
-                .and_then(|meta| meta.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            (modified, path)
-        })
-        .collect();
+    // The oldest file (last name on ties) is the first to be evicted.
+    let mut found = BinaryHeap::with_capacity(MAX_GLOB_RESULTS);
+    let mut total = 0;
+    for path in files(root, "glob", rules).filter(|path| glob.is_match(relative(path, root))) {
+        total += 1;
+        let modified = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let item = (Reverse(modified), path);
+        if found.len() < MAX_GLOB_RESULTS {
+            found.push(item);
+        } else if let Some(mut oldest) = found.peek_mut()
+            && item < *oldest
+        {
+            *oldest = item;
+        }
+    }
     if found.is_empty() {
         return Ok("No files found.".to_owned());
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let total = found.len();
     let mut out: Vec<String> = found
+        .into_sorted_vec()
         .into_iter()
-        .take(MAX_GLOB_RESULTS)
         .map(|(_, path)| path.display().to_string())
         .collect();
     if total > MAX_GLOB_RESULTS {
@@ -257,6 +265,26 @@ mod tests {
         );
         assert!(grep_blocking(tmp.path(), "(", None, false, None).is_err());
         assert!(grep_blocking(&tmp.path().join("missing"), "x", None, false, None).is_err());
+    }
+
+    #[test]
+    fn large_globs_keep_the_newest_results_and_break_ties_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let count = MAX_GLOB_RESULTS * 4;
+        for n in 0..count {
+            let file = std::fs::File::create(tmp.path().join(format!("{n:04}.rs"))).unwrap();
+            let modified = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + n as u64 / 2);
+            file.set_times(std::fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+        }
+        let started = std::time::Instant::now();
+        let output = glob_blocking(tmp.path(), "*.rs", None).unwrap();
+        eprintln!("glob {count} files: {:?}", started.elapsed());
+        let lines = output.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), MAX_GLOB_RESULTS + 1);
+        assert!(lines[0].ends_with("1998.rs") && lines[1].ends_with("1999.rs"));
+        assert!(lines[MAX_GLOB_RESULTS - 1].ends_with("1501.rs"));
+        assert_eq!(lines[MAX_GLOB_RESULTS], "[1500 more files not shown]");
     }
 
     #[test]
