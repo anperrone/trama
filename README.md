@@ -279,10 +279,10 @@ tests/             end-to-end tests on Strands' scripted model
 
 ## Build and CI
 
-Run `scripts/build.sh` from the repository root to build the locked release, smoke-test the
+Run `scripts/build.sh` from the repository root with Python 3 installed to build the locked release, smoke-test the
 binary and package it as `target/release/trama-<version>-<host>.tar.gz` with a `.sha256` checksum.
-The archive includes the executable, README and license. CI uploads artifacts for 14 days; it does not
-publish a release.
+The archive includes the executable, README, license and third-party notices. CI uploads
+artifacts for 14 days; it does not publish a release.
 
 Pull requests, pushes to `main` and manual runs start CI. New commits cancel stale runs for
 the same PR. Formatting and the RustSec audit run first, followed by three parallel jobs:
@@ -330,5 +330,6 @@ What the tests do not cover:
 
 ## License and security
 
-Licensed under [Apache-2.0](LICENSE). See [SECURITY.md](SECURITY.md) for supported versions
-and private reporting instructions.
+Trama's own code is licensed under the [MIT License](LICENSE). Dependencies retain their own
+licenses, including Apache-2.0 for Strands. Keep `THIRD-PARTY-NOTICES.txt` with redistributed
+binaries. See [SECURITY.md](SECURITY.md) for supported versions and private reporting instructions.

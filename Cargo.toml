@@ -5,7 +5,7 @@ edition = "2024"
 authors = ["Antonio Perrone"]
 rust-version = "1.96"
 description = "Agent harness on AWS Strands (Rust): tools, skills, MCP, configurable models"
-license = "Apache-2.0"
+license = "MIT"
 repository = "https://github.com/anperrone/trama"
 
 [lib]
